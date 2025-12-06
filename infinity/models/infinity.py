@@ -623,6 +623,7 @@ class Infinity(nn.Module):
         save_img_path=None,
         sampling_per_bits=1,
     ):  # returns List[idx_Bl]
+        """cfg: classifier-free guidance"""
         if g_seed is None:
             rng = None
         else:
@@ -660,7 +661,7 @@ class Infinity(nn.Module):
         kv_compact = self.text_norm(kv_compact)
         sos = cond_BD = self.text_proj_for_sos((kv_compact, cu_seqlens_k, max_seqlen_k))  # sos shape: [2, 4096]
         kv_compact = self.text_proj_for_ca(kv_compact)  # kv_compact shape: [304, 4096]
-        ca_kv = kv_compact, cu_seqlens_k, max_seqlen_k
+        ca_kv = kv_compact, cu_seqlens_k, max_seqlen_k  # ca means cross-attention.
         last_stage = sos.unsqueeze(1).expand(bs, 1, -1) + self.pos_start.expand(bs, 1, -1)
 
         with torch.amp.autocast("cuda", enabled=False):
@@ -668,7 +669,7 @@ class Infinity(nn.Module):
         accu_BChw, cur_L, ret = None, 0, []  # current length, list of reconstructed images
         idx_Bl_list, idx_Bld_list = [], []
 
-        if inference_mode:
+        if inference_mode:  # Enable kv caching on all attention blocks to speed up inference.
             for b in self.unregistered_blocks:
                 (b.sa if isinstance(b, CrossAttnBlock) else b.attn).kv_caching(True)
         else:
@@ -737,7 +738,7 @@ class Infinity(nn.Module):
 
             if (cfg != 1) and add_cfg_on_logits:
                 # print(f'add cfg on add_cfg_on_logits')
-                logits_BlV = self.get_logits(last_stage, cond_BD).mul(1 / tau_list[si])
+                logits_BlV = self.get_logits(last_stage, cond_BD).mul(1 / tau_list[si])  # Scaling logits by 1/tau_list[si]
                 logits_BlV = cfg * logits_BlV[:B] + (1 - cfg) * logits_BlV[B:]
             else:
                 logits_BlV = self.get_logits(last_stage[:B], cond_BD[:B]).mul(1 / tau_list[si])
@@ -753,6 +754,8 @@ class Infinity(nn.Module):
                 idx_Bl = sample_with_top_k_top_p_also_inplace_modifying_logits_(
                     logits_BlV, rng=rng, top_k=top_k or self.top_k, top_p=top_p or self.top_p, num_samples=1
                 )[:, :, 0]
+
+            # prepare the input for the next scale iteration
             if vae_type != 0:
                 assert returns_vemb
                 if si < gt_leak:
