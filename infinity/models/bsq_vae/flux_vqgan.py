@@ -1,38 +1,42 @@
 import argparse
 import os
+
 import imageio
-import torch
 import numpy as np
-from einops import rearrange
-from torch import Tensor, nn
+import torch
 import torch.nn.functional as F
-import torchvision
-from torchvision import transforms
-from safetensors.torch import load_file
 import torch.utils.checkpoint as checkpoint
+import torchvision
+from einops import rearrange
+from safetensors.torch import load_file
+from torch import Tensor, nn
+from torchvision import transforms
 
 from .conv import Conv
 from .multiscale_bsq import MultiScaleBSQ
 
-ptdtype = {None: torch.float32, 'fp32': torch.float32, 'bf16': torch.bfloat16}
+ptdtype = {None: torch.float32, "fp32": torch.float32, "bf16": torch.bfloat16}
+
 
 class Normalize(nn.Module):
     def __init__(self, in_channels, norm_type, norm_axis="spatial"):
         super().__init__()
         self.norm_axis = norm_axis
-        assert norm_type in ['group', 'batch', "no"]
-        if norm_type == 'group':
+        assert norm_type in ["group", "batch", "no"]
+        if norm_type == "group":
             if in_channels % 32 == 0:
                 self.norm = nn.GroupNorm(num_groups=32, num_channels=in_channels, eps=1e-6, affine=True)
-            elif in_channels % 24 == 0: 
+            elif in_channels % 24 == 0:
                 self.norm = nn.GroupNorm(num_groups=24, num_channels=in_channels, eps=1e-6, affine=True)
             else:
                 raise NotImplementedError
-        elif norm_type == 'batch':
-            self.norm = nn.SyncBatchNorm(in_channels, track_running_stats=False) # Runtime Error: grad inplace if set track_running_stats to True
-        elif norm_type == 'no':
+        elif norm_type == "batch":
+            self.norm = nn.SyncBatchNorm(
+                in_channels, track_running_stats=False
+            )  # Runtime Error: grad inplace if set track_running_stats to True
+        elif norm_type == "no":
             self.norm = nn.Identity()
-    
+
     def forward(self, x):
         if self.norm_axis == "spatial":
             if x.ndim == 4:
@@ -48,17 +52,18 @@ class Normalize(nn.Module):
             raise NotImplementedError
         return x
 
+
 def swish(x: Tensor) -> Tensor:
     try:
         return x * torch.sigmoid(x)
     except:
         device = x.device
         x = x.cpu().pin_memory()
-        return (x*torch.sigmoid(x)).to(device=device)
+        return (x * torch.sigmoid(x)).to(device=device)
 
 
 class AttnBlock(nn.Module):
-    def __init__(self, in_channels, norm_type='group', cnn_param=None):
+    def __init__(self, in_channels, norm_type="group", cnn_param=None):
         super().__init__()
         self.in_channels = in_channels
 
@@ -72,7 +77,7 @@ class AttnBlock(nn.Module):
     def attention(self, h_: Tensor) -> Tensor:
         B, _, T, _, _ = h_.shape
         h_ = self.norm(h_)
-        h_ = rearrange(h_, "B C T H W -> (B T) C H W") # spatial attention only
+        h_ = rearrange(h_, "B C T H W -> (B T) C H W")  # spatial attention only
         q = self.q(h_)
         k = self.k(h_)
         v = self.v(h_)
@@ -90,7 +95,7 @@ class AttnBlock(nn.Module):
 
 
 class ResnetBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, norm_type='group', cnn_param=None):
+    def __init__(self, in_channels: int, out_channels: int, norm_type="group", cnn_param=None):
         super().__init__()
         self.in_channels = in_channels
         out_channels = in_channels if out_channels is None else out_channels
@@ -130,11 +135,13 @@ class Downsample(nn.Module):
         super().__init__()
         assert spatial_down == True
         if cnn_type == "2d":
-            self.pad = (0,1,0,1)
+            self.pad = (0, 1, 0, 1)
         if cnn_type == "3d":
-            self.pad = (0,1,0,1,0,0) # add padding to the right for h-axis and w-axis. No padding for t-axis 
+            self.pad = (0, 1, 0, 1, 0, 0)  # add padding to the right for h-axis and w-axis. No padding for t-axis
         # no asymmetric padding in torch conv, must do it ourselves
-        self.conv = Conv(in_channels, in_channels, kernel_size=3, stride=2, padding=0, cnn_type=cnn_type, temporal_down=temporal_down)
+        self.conv = Conv(
+            in_channels, in_channels, kernel_size=3, stride=2, padding=0, cnn_type=cnn_type, temporal_down=temporal_down
+        )
 
     def forward(self, x: Tensor):
         x = nn.functional.pad(x, self.pad, mode="constant", value=0)
@@ -151,17 +158,27 @@ class Upsample(nn.Module):
         else:
             assert spatial_up == True
             if temporal_up:
-                self.scale_factor = (2,2,2)
+                self.scale_factor = (2, 2, 2)
                 self.causal_offset = -1
             else:
-                self.scale_factor = (1,2,2)
+                self.scale_factor = (1, 2, 2)
                 self.causal_offset = 0
         self.use_pxsl = use_pxsl
         if self.use_pxsl:
-            self.conv = Conv(in_channels, in_channels*4, kernel_size=3, stride=1, padding=1, cnn_type=cnn_type, causal_offset=self.causal_offset)
+            self.conv = Conv(
+                in_channels,
+                in_channels * 4,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                cnn_type=cnn_type,
+                causal_offset=self.causal_offset,
+            )
             self.pxsl = nn.PixelShuffle(2)
         else:
-            self.conv = Conv(in_channels, in_channels, kernel_size=3, stride=1, padding=1, cnn_type=cnn_type, causal_offset=self.causal_offset)
+            self.conv = Conv(
+                in_channels, in_channels, kernel_size=3, stride=1, padding=1, cnn_type=cnn_type, causal_offset=self.causal_offset
+            )
 
     def forward(self, x: Tensor):
         if self.use_pxsl:
@@ -174,7 +191,7 @@ class Upsample(nn.Module):
                 # shard across channel
                 _xs = []
                 for i in range(x.shape[1]):
-                    _x = F.interpolate(x[:,i:i+1,...], scale_factor=self.scale_factor, mode="nearest")
+                    _x = F.interpolate(x[:, i : i + 1, ...], scale_factor=self.scale_factor, mode="nearest")
                     _xs.append(_x)
                 x = torch.cat(_xs, dim=1)
             x = self.conv(x)
@@ -188,9 +205,11 @@ class Encoder(nn.Module):
         ch_mult: list[int],
         num_res_blocks: int,
         z_channels: int,
-        in_channels = 3,
-        patch_size=8, temporal_patch_size=4, 
-        norm_type='group', cnn_param=None,
+        in_channels=3,
+        patch_size=8,
+        temporal_patch_size=4,
+        norm_type="group",
+        cnn_param=None,
         use_checkpoint=False,
         use_vae=True,
     ):
@@ -207,7 +226,7 @@ class Encoder(nn.Module):
         # downsampling
         # self.conv_in = Conv(in_channels, self.ch, kernel_size=3, stride=1, padding=1)
         # cnn_param["cnn_type"] = "2d" for images, cnn_param["cnn_type"] = "3d" for videos
-        if cnn_param["conv_in_out_2d"] == "yes": # "yes" for video
+        if cnn_param["conv_in_out_2d"] == "yes":  # "yes" for video
             self.conv_in = Conv(in_channels, ch, kernel_size=3, stride=1, padding=1, cnn_type="2d")
         else:
             self.conv_in = Conv(in_channels, ch, kernel_size=3, stride=1, padding=1, cnn_type=cnn_param["cnn_type"])
@@ -231,7 +250,9 @@ class Encoder(nn.Module):
             spatial_down = True if i_level < self.max_down else False
             temporal_down = True if i_level < self.max_down and i_level >= self.temporal_down_offset else False
             if spatial_down or temporal_down:
-                down.downsample = Downsample(block_in, cnn_type=cnn_param["cnn_type"], spatial_down=spatial_down, temporal_down=temporal_down)
+                down.downsample = Downsample(
+                    block_in, cnn_type=cnn_param["cnn_type"], spatial_down=spatial_down, temporal_down=temporal_down
+                )
             self.down.append(down)
 
         # middle
@@ -246,7 +267,9 @@ class Encoder(nn.Module):
         if cnn_param["conv_inner_2d"] == "yes":
             self.conv_out = Conv(block_in, (int(use_vae) + 1) * z_channels, kernel_size=3, stride=1, padding=1, cnn_type="2d")
         else:
-            self.conv_out = Conv(block_in, (int(use_vae) + 1) * z_channels, kernel_size=3, stride=1, padding=1, cnn_type=cnn_param["cnn_type"])
+            self.conv_out = Conv(
+                block_in, (int(use_vae) + 1) * z_channels, kernel_size=3, stride=1, padding=1, cnn_type=cnn_param["cnn_type"]
+            )
 
     def forward(self, x, return_hidden=False):
         if not self.use_checkpoint:
@@ -292,12 +315,14 @@ class Decoder(nn.Module):
         ch_mult: list[int],
         num_res_blocks: int,
         z_channels: int,
-        out_ch = 3, 
-        patch_size=8, temporal_patch_size=4, 
-        norm_type="group", cnn_param=None,
+        out_ch=3,
+        patch_size=8,
+        temporal_patch_size=4,
+        norm_type="group",
+        cnn_param=None,
         use_checkpoint=False,
-        use_freq_dec=False, # use frequency features for decoder
-        use_pxsf=False
+        use_freq_dec=False,  # use frequency features for decoder
+        use_pxsf=False,
     ):
         super().__init__()
         self.max_up = np.log2(patch_size)
@@ -343,9 +368,15 @@ class Decoder(nn.Module):
             # upsample, stride=1, stride=2, stride=2 for 4x8x8 Video VAE, offset 1 compared with encoder
             # https://github.com/black-forest-labs/flux/blob/b4f689aaccd40de93429865793e84a734f4a6254/src/flux/modules/autoencoder.py#L228
             spatial_up = True if 1 <= i_level <= self.max_up else False
-            temporal_up = True if 1 <= i_level <= self.max_up and i_level >= self.temporal_up_offset+1 else False
+            temporal_up = True if 1 <= i_level <= self.max_up and i_level >= self.temporal_up_offset + 1 else False
             if spatial_up or temporal_up:
-                up.upsample = Upsample(block_in, cnn_type=cnn_param["cnn_type"], spatial_up=spatial_up, temporal_up=temporal_up, use_pxsl=self.use_pxsf)
+                up.upsample = Upsample(
+                    block_in,
+                    cnn_type=cnn_param["cnn_type"],
+                    spatial_up=spatial_up,
+                    temporal_up=temporal_up,
+                    use_pxsl=self.use_pxsf,
+                )
             self.up.insert(0, up)  # prepend to get consistent order
 
         # end
@@ -420,7 +451,7 @@ class AutoEncoder(nn.Module):
             cnn_param=cnn_param,
             use_checkpoint=args.use_checkpoint,
             use_freq_dec=args.use_freq_dec,
-            use_pxsf=args.use_pxsf # pixelshuffle for upsampling
+            use_pxsf=args.use_pxsf,  # pixelshuffle for upsampling
         )
         self.z_drop = nn.Dropout(args.z_drop)
         self.scale_factor = 0.3611
@@ -434,8 +465,8 @@ class AutoEncoder(nn.Module):
         self.use_vae = args.use_vae
         self.kl_weight = args.kl_weight
         self.lfq_weight = args.lfq_weight
-        self.image_gan_weight = args.image_gan_weight # image GAN loss weight
-        self.video_gan_weight = args.video_gan_weight # video GAN loss weight
+        self.image_gan_weight = args.image_gan_weight  # image GAN loss weight
+        self.video_gan_weight = args.video_gan_weight  # video GAN loss weight
         self.perceptual_weight = args.perceptual_weight
         self.flux_weight = args.flux_weight
         self.cycle_weight = args.cycle_weight
@@ -443,18 +474,18 @@ class AutoEncoder(nn.Module):
         self.cycle_gan_weight = args.cycle_gan_weight
 
         self.flux_image_encoder = None
-        
+
         if not args.use_vae:
-            if args.quantizer_type == 'MultiScaleBSQ':
+            if args.quantizer_type == "MultiScaleBSQ":
                 self.quantizer = MultiScaleBSQ(
-                    dim = args.codebook_dim,                        # this is the input feature dimension, defaults to log2(codebook_size) if not defined  
-                    codebook_size = args.codebook_size,             # codebook size, must be a power of 2
-                    entropy_loss_weight = args.entropy_loss_weight, # how much weight to place on entropy loss
-                    diversity_gamma = args.diversity_gamma,         # within entropy loss, how much weight to give to diversity of codes, taken from https://arxiv.org/abs/1911.05894
-                    preserve_norm=args.preserve_norm,               # preserve norm of the input for BSQ
-                    ln_before_quant=args.ln_before_quant,           # use layer norm before quantization
-                    ln_init_by_sqrt=args.ln_init_by_sqrt,           # layer norm init value 1/sqrt(d)
-                    commitment_loss_weight=args.commitment_loss_weight, # loss weight of commitment loss
+                    dim=args.codebook_dim,  # this is the input feature dimension, defaults to log2(codebook_size) if not defined
+                    codebook_size=args.codebook_size,  # codebook size, must be a power of 2
+                    entropy_loss_weight=args.entropy_loss_weight,  # how much weight to place on entropy loss
+                    diversity_gamma=args.diversity_gamma,  # within entropy loss, how much weight to give to diversity of codes, taken from https://arxiv.org/abs/1911.05894
+                    preserve_norm=args.preserve_norm,  # preserve norm of the input for BSQ
+                    ln_before_quant=args.ln_before_quant,  # use layer norm before quantization
+                    ln_init_by_sqrt=args.ln_init_by_sqrt,  # layer norm init value 1/sqrt(d)
+                    commitment_loss_weight=args.commitment_loss_weight,  # loss weight of commitment loss
                     new_quant=args.new_quant,
                     use_decay_factor=args.use_decay_factor,
                     mask_out=args.mask_out,
@@ -466,21 +497,20 @@ class AutoEncoder(nn.Module):
                     remove_residual_detach=args.remove_residual_detach,
                     use_out_phi=args.use_out_phi,
                     use_out_phi_res=args.use_out_phi_res,
-                    random_flip = args.random_flip,
-                    flip_prob = args.flip_prob,
-                    flip_mode = args.flip_mode,
-                    max_flip_lvl = args.max_flip_lvl,
-                    random_flip_1lvl = args.random_flip_1lvl,
-                    flip_lvl_idx = args.flip_lvl_idx,
-                    drop_when_test = args.drop_when_test,
-                    drop_lvl_idx = args.drop_lvl_idx,
-                    drop_lvl_num = args.drop_lvl_num,
+                    random_flip=args.random_flip,
+                    flip_prob=args.flip_prob,
+                    flip_mode=args.flip_mode,
+                    max_flip_lvl=args.max_flip_lvl,
+                    random_flip_1lvl=args.random_flip_1lvl,
+                    flip_lvl_idx=args.flip_lvl_idx,
+                    drop_when_test=args.drop_when_test,
+                    drop_lvl_idx=args.drop_lvl_idx,
+                    drop_lvl_num=args.drop_lvl_num,
                 )
                 self.quantize = self.quantizer
                 self.vocab_size = args.codebook_size
             else:
                 raise NotImplementedError(f"{args.quantizer_type} not supported")
-
 
     def forward(self, x):
         is_image = x.ndim == 4
@@ -492,21 +522,22 @@ class AutoEncoder(nn.Module):
         enc_dtype = ptdtype[self.args.encoder_dtype]
 
         with torch.amp.autocast("cuda", dtype=enc_dtype):
-            h, hs, hs_mid = self.encoder(x, return_hidden=True) # B C H W or B C T H W
+            h, hs, hs_mid = self.encoder(x, return_hidden=True)  # B C H W or B C T H W
         hs = [_h.detach() for _h in hs]
         hs_mid = [_h.detach() for _h in hs_mid]
         h = h.to(dtype=torch.float32)
         # print(z.shape)
-        # Multiscale LFQ            
+        # Multiscale LFQ
         z, all_indices, _, _, all_loss, _ = self.quantizer(h)
         x_recon = self.decoder(z)
         vq_output = {
-            "commitment_loss": torch.mean(all_loss) * self.lfq_weight, # here commitment loss is sum of commitment loss and entropy penalty
-            "encodings": all_indices, 
+            "commitment_loss": torch.mean(all_loss)
+            * self.lfq_weight,  # here commitment loss is sum of commitment loss and entropy penalty
+            "encodings": all_indices,
         }
         return x_recon, vq_output
 
-    def encode_for_raw_features(self, x, scale_schedule, return_residual_norm_per_scale=False):
+    def encode_for_raw_features(self, x, scale_schedule=None, return_residual_norm_per_scale=False):
         is_image = x.ndim == 4
         if not is_image:
             B, C, T, H, W = x.shape
@@ -516,24 +547,26 @@ class AutoEncoder(nn.Module):
 
         enc_dtype = ptdtype[self.args.encoder_dtype]
         with torch.amp.autocast("cuda", dtype=enc_dtype):
-            h, hs, hs_mid = self.encoder(x, return_hidden=True) # B C H W or B C T H W
+            h, hs, hs_mid = self.encoder(x, return_hidden=True)  # B C H W or B C T H W
 
         hs = [_h.detach() for _h in hs]
         hs_mid = [_h.detach() for _h in hs_mid]
         h = h.to(dtype=torch.float32)
         return h, hs, hs_mid
-    
+
     def encode(self, x, scale_schedule, return_residual_norm_per_scale=False):
         h, hs, hs_mid = self.encode_for_raw_features(x, scale_schedule, return_residual_norm_per_scale)
         # Multiscale LFQ
-        z, all_indices, all_bit_indices, residual_norm_per_scale, all_loss, var_input = self.quantizer(h, scale_schedule=scale_schedule, return_residual_norm_per_scale=return_residual_norm_per_scale)
+        z, all_indices, all_bit_indices, residual_norm_per_scale, all_loss, var_input = self.quantizer(
+            h, scale_schedule=scale_schedule, return_residual_norm_per_scale=return_residual_norm_per_scale
+        )
         return h, z, all_indices, all_bit_indices, residual_norm_per_scale, var_input
 
     def decode(self, z):
         x_recon = self.decoder(z)
         x_recon = torch.clamp(x_recon, min=-1, max=1)
         return x_recon
-    
+
     def decode_from_indices(self, all_indices, scale_schedule, label_type):
         summed_codes = 0
         for idx_Bl in all_indices:
@@ -552,6 +585,5 @@ class AutoEncoder(nn.Module):
         parser.add_argument("--cycle_feat_weight", type=float, default=0)
         parser.add_argument("--cycle_gan_weight", type=float, default=0)
         parser.add_argument("--cycle_loop", type=int, default=0)
-        parser.add_argument("--z_drop", type=float, default=0.)
+        parser.add_argument("--z_drop", type=float, default=0.0)
         return parser
-
