@@ -1,0 +1,706 @@
+"""
+AREdit: Training-Free Text-Guided Image Editing with Visual Autoregressive Model
+
+This module implements the core AREdit algorithm based on the paper:
+"Training-Free Text-Guided Image Editing with Visual Autoregressive Model"
+(https://arxiv.org/abs/2503.23897)
+
+Key Components:
+1. Caching Mechanism: Store token indices and probability distributions from source image
+2. Adaptive Fine-Grained Masking: Identify edit regions via probability divergence
+3. Token Re-assembling: Combine cached and newly generated tokens
+"""
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from dataclasses import dataclass
+from typing import List, Optional, Tuple, Union
+
+from .utils import compute_tv_distance, sample_from_logits
+
+
+@dataclass
+class CacheEntry:
+    """Cache entry for a single scale."""
+    scale_idx: int
+    gt_indices: torch.Tensor  # Ground truth token indices from original image
+    src_probs: torch.Tensor   # Probability distribution with source prompt
+    src_logits: torch.Tensor  # Logits with source prompt
+
+
+@dataclass
+class EditCache:
+    """Complete cache for source image."""
+    entries: List[CacheEntry]
+    scale_schedule: List[Tuple[int, int, int]]
+    
+    def __len__(self):
+        return len(self.entries)
+    
+    def __getitem__(self, idx):
+        return self.entries[idx]
+
+
+class AREdit:
+    """
+    Training-Free Text-Guided Image Editing using Visual Autoregressive Model.
+    
+    This class implements the AREdit method which enables text-guided image
+    editing without any fine-tuning. It works by:
+    1. Caching probability distributions from the source image with source prompt
+    2. Computing adaptive masks based on divergence between source/target prompts
+    3. Re-assembling tokens from cached and newly generated sources
+    
+    Example:
+        >>> from AREdit import AREdit, load_image
+        >>> editor = AREdit(model, vae, text_encoder, tokenizer)
+        >>> image = load_image("dog.jpg")
+        >>> result = editor.edit(
+        ...     image,
+        ...     source_prompt="a photo of a dog",
+        ...     target_prompt="a photo of a cat",
+        ... )
+    """
+    
+    def __init__(
+        self,
+        model,
+        vae,
+        text_encoder,
+        text_tokenizer,
+        device: str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+    ):
+        """
+        Initialize AREdit with pre-loaded models.
+        
+        Args:
+            model: Infinity transformer model
+            vae: Visual tokenizer (VAE) model
+            text_encoder: T5 text encoder
+            text_tokenizer: T5 tokenizer
+            device: Device for computation
+            dtype: Data type for computation
+        """
+        self.model = model
+        self.vae = vae
+        self.text_encoder = text_encoder
+        self.text_tokenizer = text_tokenizer
+        self.device = device
+        self.dtype = dtype
+        
+        # Put models in eval mode
+        self.model.eval()
+        self.vae.eval()
+        self.text_encoder.eval()
+    
+    def encode_text(self, prompts: Union[str, List[str]]) -> Tuple:
+        """
+        Encode text prompts into text condition tuples.
+        
+        Args:
+            prompts: Single prompt or list of prompts
+            
+        Returns:
+            Tuple of (kv_compact, lens, cu_seqlens, max_seqlen)
+        """
+        if isinstance(prompts, str):
+            prompts = [prompts]
+        
+        tokens = self.text_tokenizer(
+            text=prompts,
+            max_length=512,
+            padding="max_length",
+            truncation=True,
+            return_tensors="pt",
+        )
+        
+        input_ids = tokens.input_ids.to(self.device)
+        mask = tokens.attention_mask.to(self.device)
+        
+        with torch.no_grad():
+            text_features = self.text_encoder(
+                input_ids=input_ids,
+                attention_mask=mask
+            )["last_hidden_state"].float()
+        
+        lens: List[int] = mask.sum(dim=-1).tolist()
+        cu_seqlens = F.pad(
+            mask.sum(dim=-1).to(dtype=torch.int32).cumsum_(0),
+            (1, 0)
+        )
+        max_seqlen = max(lens)
+        
+        # Compact the features
+        kv_compact = []
+        for len_i, feat_i in zip(lens, text_features.unbind(0)):
+            kv_compact.append(feat_i[:len_i])
+        kv_compact = torch.cat(kv_compact, dim=0)
+        
+        return (kv_compact, lens, cu_seqlens, max_seqlen)
+    
+    def _prepare_text_conditioning(
+        self,
+        text_cond: Tuple,
+    ) -> Tuple[torch.Tensor, Tuple]:
+        """
+        Prepare text conditioning for the model.
+        
+        Args:
+            text_cond: Text condition tuple from encode_text
+            
+        Returns:
+            Tuple of (cond_BD, ca_kv) for the model
+        """
+        kv_compact, lens, cu_seqlens, max_seqlen = text_cond
+        
+        # Normalize and project
+        kv_compact_norm = self.model.text_norm(kv_compact)
+        cond_BD = self.model.text_proj_for_sos((kv_compact_norm, cu_seqlens, max_seqlen))
+        kv_compact_proj = self.model.text_proj_for_ca(kv_compact_norm)
+        ca_kv = (kv_compact_proj, cu_seqlens, max_seqlen)
+        
+        # Get adaptive layer norm conditioning
+        with torch.amp.autocast("cuda", enabled=False):
+            cond_BD_gss = self.model.shared_ada_lin(cond_BD.float()).float()
+        
+        return cond_BD, cond_BD_gss, ca_kv
+    
+    def _get_gt_indices(
+        self,
+        image: torch.Tensor,
+        scale_schedule: List[Tuple[int, int, int]],
+    ) -> List[torch.Tensor]:
+        """
+        Get ground truth token indices from the original image.
+        
+        Args:
+            image: Input image tensor [B, 3, H, W] in [-1, 1]
+            scale_schedule: List of (t, h, w) tuples
+            
+        Returns:
+            List of token indices for each scale
+        """
+        # Adjust scale schedule for spatial patchify if needed
+        if self.model.apply_spatial_patchify:
+            vae_scale_schedule = [(pt, 2 * ph, 2 * pw) for pt, ph, pw in scale_schedule]
+        else:
+            vae_scale_schedule = scale_schedule
+        
+        # Encode image to get raw features
+        with torch.amp.autocast("cuda", dtype=self.dtype):
+            h, hs, hs_mid = self.vae.encode_for_raw_features(image)
+        
+        # Quantize to get indices at each scale
+        # Using the VAE's multi-scale quantizer
+        B, C, H, W = h.shape
+        
+        # Project and quantize
+        quantized_out, all_indices, all_bit_indices, _, _, _ = self.vae.quantizer(
+            h,
+            scale_schedule=vae_scale_schedule,
+        )
+        
+        return all_bit_indices  # Returns bit indices for each scale
+    
+    def _forward_blocks(
+        self,
+        x: torch.Tensor,
+        cond_BD_gss: torch.Tensor,
+        ca_kv: Tuple,
+        scale_schedule: List[Tuple[int, int, int]],
+        scale_idx: int,
+    ) -> torch.Tensor:
+        """
+        Run forward pass through transformer blocks for a single scale.
+        
+        Args:
+            x: Input hidden states [B, L, C]
+            cond_BD_gss: Conditioning tensor
+            ca_kv: Cross-attention key-value tuple
+            scale_schedule: Full scale schedule
+            scale_idx: Current scale index
+            
+        Returns:
+            Output hidden states [B, L, C]
+        """
+        # Get attention function if using flex attention
+        attn_fn = None
+        if self.model.use_flex_attn:
+            attn_fn = self.model.attn_fn_compile_dict.get(
+                tuple(scale_schedule[: (scale_idx + 1)]), None
+            )
+        
+        # Run through block chunks
+        feat = x
+        for block_idx, block_chunk in enumerate(self.model.block_chunks):
+            # Add level embedding
+            if self.model.add_lvl_embeding_only_first_block and block_idx == 0:
+                feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+            if not self.model.add_lvl_embeding_only_first_block:
+                feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+            
+            # Run through each module in the chunk
+            for module in block_chunk.module:
+                feat = module(
+                    x=feat,
+                    cond_BD=cond_BD_gss,
+                    ca_kv=ca_kv,
+                    attn_bias_or_two_vector=None,
+                    attn_fn=attn_fn,
+                    scale_schedule=scale_schedule,
+                    rope2d_freqs_grid=self.model.rope2d_freqs_grid,
+                    scale_ind=scale_idx,
+                )
+        
+        return feat
+    
+    def _get_logits(
+        self,
+        hidden: torch.Tensor,
+        cond_BD: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Get logits from hidden states.
+        
+        Args:
+            hidden: Hidden states [B, L, C]
+            cond_BD: Conditioning tensor
+            
+        Returns:
+            Logits [B, L, V] or [B, L, D, 2] for bit labels
+        """
+        return self.model.get_logits(hidden, cond_BD)
+    
+    def _enable_kv_caching(self, enable: bool = True):
+        """Enable or disable KV caching in attention blocks."""
+        for b in self.model.unregistered_blocks:
+            from infinity.models.basic import CrossAttnBlock
+            attn = b.sa if isinstance(b, CrossAttnBlock) else b.attn
+            attn.kv_caching(enable)
+    
+    @torch.no_grad()
+    def cache_source_image(
+        self,
+        image: torch.Tensor,
+        source_prompt: str,
+        scale_schedule: List[Tuple[int, int, int]],
+        tau: float = 1.0,
+    ) -> EditCache:
+        """
+        Cache probability distributions and token indices from source image.
+        
+        This runs a forward pass with the source prompt to capture:
+        - Probability distributions at each scale P(x | source_text, x_<k)
+        - Ground truth token indices from the original image
+        
+        Args:
+            image: Input image tensor [1, 3, H, W] in [-1, 1]
+            source_prompt: Description of the source image
+            scale_schedule: List of (t, h, w) tuples for multi-scale generation
+            tau: Temperature for probability computation
+            
+        Returns:
+            EditCache containing cached probabilities and indices
+        """
+        B = 1  # Only support batch size 1 for now
+        
+        # Encode source text
+        src_text_cond = self.encode_text(source_prompt)
+        src_cond_BD, src_cond_BD_gss, src_ca_kv = self._prepare_text_conditioning(src_text_cond)
+        
+        # Get ground truth indices from image
+        gt_bit_indices = self._get_gt_indices(image, scale_schedule)
+        
+        # Initialize cache
+        cache_entries = []
+        
+        # Get VAE scale schedule
+        if self.model.apply_spatial_patchify:
+            vae_scale_schedule = [(pt, 2 * ph, 2 * pw) for pt, ph, pw in scale_schedule]
+        else:
+            vae_scale_schedule = scale_schedule
+        
+        # Initialize hidden state with SOS token
+        sos = src_cond_BD.unsqueeze(1).expand(B, 1, -1) + self.model.pos_start.expand(B, 1, -1)
+        last_stage = sos
+        
+        # Enable KV caching
+        self._enable_kv_caching(True)
+        
+        summed_codes = 0
+        
+        try:
+            for si, pn in enumerate(scale_schedule):
+                # Forward through blocks
+                hidden = self._forward_blocks(
+                    last_stage, src_cond_BD_gss, src_ca_kv, scale_schedule, si
+                )
+                
+                # Get logits and probabilities
+                logits = self._get_logits(hidden, src_cond_BD)
+                
+                # Handle bit labels
+                if self.model.use_bit_label:
+                    logits = logits.reshape(B, -1, 2)  # [B, L*D, 2]
+                
+                # Compute probabilities
+                probs = F.softmax(logits / tau, dim=-1)
+                
+                # Get GT indices for this scale
+                gt_idx = gt_bit_indices[si]  # [B, H, W, D] or similar
+                
+                # Cache entry
+                cache_entries.append(CacheEntry(
+                    scale_idx=si,
+                    gt_indices=gt_idx,
+                    src_probs=probs.clone(),
+                    src_logits=logits.clone(),
+                ))
+                
+                # Prepare next stage input using GT indices
+                if si < len(scale_schedule) - 1:
+                    # Reshape indices for VAE
+                    idx_reshaped = gt_idx.reshape(B, pn[1], pn[2], -1)
+                    if self.model.apply_spatial_patchify:
+                        idx_reshaped = idx_reshaped.permute(0, 3, 1, 2)
+                        idx_reshaped = F.pixel_shuffle(idx_reshaped, 2)
+                        idx_reshaped = idx_reshaped.permute(0, 2, 3, 1)
+                    idx_reshaped = idx_reshaped.unsqueeze(1)
+                    
+                    # Convert to codes
+                    codes = self.vae.quantizer.lfq.indices_to_codes(
+                        idx_reshaped, label_type="bit_label"
+                    )
+                    
+                    # Accumulate codes
+                    if si == 0:
+                        summed_codes = codes
+                    else:
+                        summed_codes = summed_codes + F.interpolate(
+                            codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
+                        )
+                    
+                    # Interpolate to next scale
+                    next_size = vae_scale_schedule[si + 1]
+                    next_feat = F.interpolate(
+                        summed_codes, size=next_size, mode=self.vae.quantizer.z_interplote_up
+                    )
+                    next_feat = next_feat.squeeze(-3)
+                    
+                    if self.model.apply_spatial_patchify:
+                        next_feat = F.pixel_unshuffle(next_feat, 2)
+                    
+                    next_feat = next_feat.reshape(B, next_feat.shape[1], -1).permute(0, 2, 1)
+                    last_stage = self.model.word_embed(self.model.norm0_ve(next_feat))
+        
+        finally:
+            # Disable KV caching
+            self._enable_kv_caching(False)
+        
+        return EditCache(
+            entries=cache_entries,
+            scale_schedule=scale_schedule,
+        )
+    
+    def compute_adaptive_mask(
+        self,
+        src_probs: torch.Tensor,
+        tgt_probs: torch.Tensor,
+        threshold: float = 0.5,
+        mode: str = "tv",
+    ) -> torch.Tensor:
+        """
+        Compute adaptive mask based on probability divergence.
+        
+        Regions where source and target distributions differ significantly
+        are marked for editing (mask=1), while similar regions are preserved (mask=0).
+        
+        Args:
+            src_probs: Source probability distribution [B, L, V]
+            tgt_probs: Target probability distribution [B, L, V]
+            threshold: Divergence threshold (higher = smaller edit region)
+            mode: Distance metric ("tv" for total variation, "kl" for KL divergence)
+            
+        Returns:
+            Binary mask [B, L] where 1 = edit, 0 = preserve
+        """
+        if mode == "tv":
+            # Total Variation distance
+            divergence = compute_tv_distance(src_probs, tgt_probs, dim=-1)
+        elif mode == "kl":
+            # Symmetric KL divergence
+            from .utils import compute_kl_divergence
+            kl_pq = compute_kl_divergence(src_probs, tgt_probs, dim=-1)
+            kl_qp = compute_kl_divergence(tgt_probs, src_probs, dim=-1)
+            divergence = 0.5 * (kl_pq + kl_qp)
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+        
+        # Threshold to get binary mask
+        # Normalize divergence to [0, 1] range for TV distance (max is 1.0)
+        mask = (divergence > threshold).float()
+        
+        return mask
+    
+    def reassemble_tokens(
+        self,
+        cached_tokens: torch.Tensor,
+        generated_tokens: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Combine cached tokens with newly generated tokens based on mask.
+        
+        Args:
+            cached_tokens: Cached token indices from source image [B, L, D] or [B, L]
+            generated_tokens: Newly sampled token indices [B, L, D] or [B, L]
+            mask: Binary mask [B, L] where 1 = use generated, 0 = use cached
+            
+        Returns:
+            Combined token indices
+        """
+        # Expand mask to match token dimensions
+        if cached_tokens.dim() > mask.dim():
+            mask = mask.unsqueeze(-1).expand_as(cached_tokens)
+        
+        # Reassemble: cached where mask=0, generated where mask=1
+        return mask * generated_tokens + (1 - mask) * cached_tokens
+    
+    @torch.no_grad()
+    def edit(
+        self,
+        image: torch.Tensor,
+        source_prompt: str,
+        target_prompt: str,
+        cfg: float = 3.0,
+        tau: float = 1.0,
+        top_k: int = 900,
+        top_p: float = 0.97,
+        gamma: int = 4,
+        threshold: float = 0.5,
+        mask_mode: str = "tv",
+        negative_prompt: str = "",
+        seed: Optional[int] = None,
+        scale_schedule: Optional[List[Tuple[int, int, int]]] = None,
+        return_intermediates: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, dict]]:
+        """
+        Main editing method.
+        
+        Performs text-guided image editing by:
+        1. Caching source image tokens and probability distributions
+        2. For each scale, computing adaptive mask from probability divergence
+        3. Sampling new tokens from target distribution with CFG
+        4. Reassembling cached and new tokens based on mask
+        5. Decoding the final image
+        
+        Args:
+            image: Input image tensor [1, 3, H, W] in [-1, 1]
+            source_prompt: Description of the source image
+            target_prompt: Description of the desired edited image
+            cfg: Classifier-free guidance scale
+            tau: Sampling temperature
+            top_k: Top-k sampling parameter
+            top_p: Nucleus sampling parameter
+            gamma: Number of initial scales to preserve (forces mask=0)
+            threshold: Mask threshold (higher = smaller edit region)
+            mask_mode: Distance metric for mask ("tv" or "kl")
+            negative_prompt: Negative prompt for CFG (empty string for unconditional)
+            seed: Random seed for reproducibility
+            scale_schedule: Optional custom scale schedule
+            return_intermediates: Whether to return intermediate results
+            
+        Returns:
+            Edited image tensor [1, 3, H, W] in [0, 1]
+            If return_intermediates=True, also returns dict with masks and indices
+        """
+        B = 1  # Only support batch size 1
+        
+        # Set random seed if provided
+        rng = None
+        if seed is not None:
+            rng = torch.Generator(device=self.device)
+            rng.manual_seed(seed)
+        
+        # Get scale schedule from model if not provided
+        if scale_schedule is None:
+            scale_schedule = self.model.raw_scale_schedule
+        
+        # Get VAE scale schedule
+        if self.model.apply_spatial_patchify:
+            vae_scale_schedule = [(pt, 2 * ph, 2 * pw) for pt, ph, pw in scale_schedule]
+        else:
+            vae_scale_schedule = scale_schedule
+        
+        # Cache source image
+        cache = self.cache_source_image(image, source_prompt, scale_schedule, tau)
+        
+        # Encode target and negative prompts
+        tgt_text_cond = self.encode_text(target_prompt)
+        tgt_cond_BD, tgt_cond_BD_gss, tgt_ca_kv = self._prepare_text_conditioning(tgt_text_cond)
+        
+        # Prepare negative prompt for CFG
+        if cfg != 1.0:
+            neg_text_cond = self.encode_text(negative_prompt if negative_prompt else "")
+            neg_cond_BD, neg_cond_BD_gss, neg_ca_kv = self._prepare_text_conditioning(neg_text_cond)
+        
+        # Initialize generation
+        sos = tgt_cond_BD.unsqueeze(1).expand(B, 1, -1) + self.model.pos_start.expand(B, 1, -1)
+        last_stage = sos
+        
+        # Track intermediates if requested
+        intermediates = {
+            "masks": [],
+            "change_ratios": [],
+            "generated_indices": [],
+            "final_indices": [],
+        }
+        
+        # Enable KV caching
+        self._enable_kv_caching(True)
+        
+        summed_codes = 0
+        
+        try:
+            for si, pn in enumerate(scale_schedule):
+                # Get cached entry
+                cache_entry = cache[si]
+                
+                # Forward through blocks with target prompt
+                tgt_hidden = self._forward_blocks(
+                    last_stage, tgt_cond_BD_gss, tgt_ca_kv, scale_schedule, si
+                )
+                tgt_logits = self._get_logits(tgt_hidden, tgt_cond_BD)
+                
+                # Apply CFG if enabled
+                if cfg != 1.0:
+                    # Need to reset KV cache and run negative forward
+                    self._enable_kv_caching(False)
+                    self._enable_kv_caching(True)
+                    
+                    neg_hidden = self._forward_blocks(
+                        last_stage, neg_cond_BD_gss, neg_ca_kv, scale_schedule, si
+                    )
+                    neg_logits = self._get_logits(neg_hidden, neg_cond_BD)
+                    
+                    # CFG: logits = neg + cfg * (tgt - neg)
+                    logits_gen = neg_logits + cfg * (tgt_logits - neg_logits)
+                else:
+                    logits_gen = tgt_logits
+                
+                # Handle bit labels
+                if self.model.use_bit_label:
+                    logits_gen = logits_gen.reshape(B, -1, 2)
+                
+                # Apply temperature
+                logits_gen = logits_gen / tau
+                
+                # Compute target probabilities for mask
+                tgt_probs = F.softmax(logits_gen, dim=-1)
+                
+                # Compute adaptive mask
+                src_probs = cache_entry.src_probs
+                
+                # Compute divergence-based mask
+                mask = self.compute_adaptive_mask(
+                    src_probs, tgt_probs, threshold=threshold, mode=mask_mode
+                )
+                
+                # Force preserve for first gamma scales
+                if si < gamma:
+                    mask = torch.zeros_like(mask)
+                
+                # Sample new tokens from target distribution
+                gen_indices = sample_from_logits(
+                    logits_gen, top_k=top_k, top_p=top_p, temperature=1.0, rng=rng
+                )
+                
+                # Reshape for bit labels
+                if self.model.use_bit_label:
+                    gen_indices = gen_indices.reshape(B, -1, cache_entry.gt_indices.shape[-1])
+                
+                # Flatten GT indices to match generated shape
+                gt_flat = cache_entry.gt_indices.reshape(B, -1, cache_entry.gt_indices.shape[-1])
+                
+                # Flatten mask to match
+                seq_len = gt_flat.shape[1]
+                if self.model.use_bit_label:
+                    # Mask is [B, L*D] for bit labels, need to reshape to [B, L]
+                    mask = mask.reshape(B, seq_len, -1).mean(dim=-1)  # Average over bits
+                    mask = (mask > 0.5).float()  # Re-threshold
+                
+                # Reassemble tokens
+                final_indices = self.reassemble_tokens(gt_flat, gen_indices, mask)
+                
+                # Track intermediates
+                change_ratio = mask.float().mean().item()
+                intermediates["masks"].append(mask)
+                intermediates["change_ratios"].append(change_ratio)
+                intermediates["generated_indices"].append(gen_indices)
+                intermediates["final_indices"].append(final_indices)
+                
+                print(f"Scale {si}: Change ratio = {change_ratio * 100:.2f}%")
+                
+                # Prepare next stage input
+                if si < len(scale_schedule) - 1:
+                    # Reshape for VAE
+                    idx_reshaped = final_indices.reshape(B, pn[1], pn[2], -1)
+                    if self.model.apply_spatial_patchify:
+                        idx_reshaped = idx_reshaped.permute(0, 3, 1, 2)
+                        idx_reshaped = F.pixel_shuffle(idx_reshaped, 2)
+                        idx_reshaped = idx_reshaped.permute(0, 2, 3, 1)
+                    idx_reshaped = idx_reshaped.unsqueeze(1)
+                    
+                    # Convert to codes
+                    codes = self.vae.quantizer.lfq.indices_to_codes(
+                        idx_reshaped, label_type="bit_label"
+                    )
+                    
+                    # Accumulate codes
+                    if si == 0:
+                        summed_codes = codes
+                    else:
+                        summed_codes = summed_codes + F.interpolate(
+                            codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
+                        )
+                    
+                    # Interpolate to next scale
+                    next_size = vae_scale_schedule[si + 1]
+                    next_feat = F.interpolate(
+                        summed_codes, size=next_size, mode=self.vae.quantizer.z_interplote_up
+                    )
+                    next_feat = next_feat.squeeze(-3)
+                    
+                    if self.model.apply_spatial_patchify:
+                        next_feat = F.pixel_unshuffle(next_feat, 2)
+                    
+                    next_feat = next_feat.reshape(B, next_feat.shape[1], -1).permute(0, 2, 1)
+                    last_stage = self.model.word_embed(self.model.norm0_ve(next_feat))
+                else:
+                    # Last scale - add final codes
+                    idx_reshaped = final_indices.reshape(B, pn[1], pn[2], -1)
+                    if self.model.apply_spatial_patchify:
+                        idx_reshaped = idx_reshaped.permute(0, 3, 1, 2)
+                        idx_reshaped = F.pixel_shuffle(idx_reshaped, 2)
+                        idx_reshaped = idx_reshaped.permute(0, 2, 3, 1)
+                    idx_reshaped = idx_reshaped.unsqueeze(1)
+                    
+                    codes = self.vae.quantizer.lfq.indices_to_codes(
+                        idx_reshaped, label_type="bit_label"
+                    )
+                    summed_codes = summed_codes + codes
+        
+        finally:
+            # Disable KV caching
+            self._enable_kv_caching(False)
+        
+        # Decode final image
+        img = self.vae.decode(summed_codes.squeeze(-3))
+        img = (img + 1) / 2  # [-1, 1] -> [0, 1]
+        img = img.clamp(0, 1)
+        
+        if return_intermediates:
+            return img, intermediates
+        return img
