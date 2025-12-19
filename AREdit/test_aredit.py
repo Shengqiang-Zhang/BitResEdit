@@ -665,14 +665,21 @@ class TestCacheReconstruction:
                 vae_recon = (vae_recon + 1) / 2
                 vae_recon = vae_recon.clamp(0, 1)
 
-        # Compute difference
-        diff = (reconstructed - vae_recon).abs().mean().item()
+        # Compute difference (quantization loss only)
+        diff_quant = (reconstructed - vae_recon).abs().mean().item()
 
-        print(f"Reconstruction difference: {diff}")
+        # Compute difference from original (VAE + quantization loss)
+        original_01 = (test_image + 1) / 2  # Convert from [-1, 1] to [0, 1]
+        diff_original = (reconstructed - original_01).abs().mean().item()
+        diff_vae = (vae_recon - original_01).abs().mean().item()
+
+        print(f"Reconstruction difference (quantization only): {diff_quant}")
+        print(f"Reconstruction difference (from original): {diff_original}")
+        print(f"VAE direct difference (from original): {diff_vae}")
 
         # Should be reasonably close (allowing for multi-scale quantization differences)
         # Multi-scale quantization has higher loss than direct VAE encode-decode
-        assert diff < 0.2, f"Reconstruction difference too large: {diff}"
+        assert diff_quant < 0.2, f"Reconstruction difference too large: {diff_quant}"
 
         # Verify cache structure
         assert len(cache.entries) == len(scale_schedule)
@@ -687,7 +694,7 @@ class TestCacheReconstruction:
         [
             # Add your image paths and corresponding prompts here:
             # ("/path/to/your/image.jpg", "description of the image"),
-            ("data/infinity_toy_data/images/1220076234599834949.jpg", "a photo of a home"),
+            ("data/infinity_toy_data/images/1220076234599834949.jpg", "a photo of a dog"),
             pytest.param(
                 "assets/sample_dog.jpg",
                 "a photo of a dog",
@@ -763,9 +770,17 @@ class TestCacheReconstruction:
                 vae_recon = (vae_recon + 1) / 2
                 vae_recon = vae_recon.clamp(0, 1)
 
-        # Compute difference
-        diff = (reconstructed - vae_recon).abs().mean().item()
-        print(f"Reconstruction difference: {diff}")
+        # Compute difference (quantization loss only)
+        diff_quant = (reconstructed - vae_recon).abs().mean().item()
+
+        # Compute difference from original (VAE + quantization loss)
+        original_01 = (test_image + 1) / 2  # Convert from [-1, 1] to [0, 1]
+        diff_original = (reconstructed - original_01).abs().mean().item()
+        diff_vae = (vae_recon - original_01).abs().mean().item()
+
+        print(f"Reconstruction difference (quantization only): {diff_quant}")
+        print(f"Reconstruction difference (from original): {diff_original}")
+        print(f"VAE direct difference (from original): {diff_vae}")
 
         # Save comparison images for visual inspection
         from .utils import save_image
@@ -780,7 +795,7 @@ class TestCacheReconstruction:
         print(f"Saved comparison images to {save_dir}/")
 
         # Should be reasonably close
-        assert diff < 0.2, f"Reconstruction difference too large: {diff}"
+        assert diff_quant < 0.2, f"Reconstruction difference too large: {diff_quant}"
 
         # Verify cache structure
         assert len(cache.entries) == len(scale_schedule)
