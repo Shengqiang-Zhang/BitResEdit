@@ -580,7 +580,6 @@ class AREdit:
                 # Apply CFG if enabled
                 if cfg != 1.0:
                     # Need to reset KV cache and run negative forward
-                    self._enable_kv_caching(False)
                     self._enable_kv_caching(True)
 
                     neg_hidden = self._forward_blocks(last_stage, neg_cond_BD_gss, neg_ca_kv, scale_schedule, si)
