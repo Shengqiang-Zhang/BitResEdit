@@ -1,0 +1,13 @@
+# Wandb/Logging Configuration
+mode: online       # online, offline, or disabled
+project: AREdit-PIE-Bench
+entity: null       # Your wandb entity (username or team)
+name: null         # Run name (auto-generated if null)
+tags: []           # Tags for the run
+notes: null        # Notes for the run
+
+# Logging settings
+log_images: true         # Log sample edited images
+log_images_every: 50     # Log images every N images
+log_metrics: true        # Log per-image metrics
+save_code: true          # Save code to wandb

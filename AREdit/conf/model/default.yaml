@@ -1,0 +1,20 @@
+# Model Configuration
+model_path: weights/infinity_2b_reg.pth
+vae_path: weights/infinity_vae_d32_reg.pth
+t5_path: weights/flan-t5-xl
+
+# Model type settings
+model_type: infinity_2b
+vae_type: 32
+text_channels: 2048
+
+# Architecture settings
+cfg_insertion_layer: 0
+add_lvl_embeding_only_first_block: 1
+use_bit_label: 1
+rope2d_each_sa_layer: 1
+rope2d_normalized_by_hw: 2
+use_scale_schedule_embedding: 0
+sampling_per_bits: 1
+apply_spatial_patchify: 0
+use_flex_attn: 0

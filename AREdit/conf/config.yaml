@@ -1,0 +1,37 @@
+# PIE-Bench Evaluation Config
+defaults:
+  - model: default
+  - edit: default
+  - logging: default
+  - _self_
+
+# Data paths
+data:
+  path: data/PIE-Bench_v1
+  mapping_file: mapping_file.json
+  categories: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  max_images: null  # null for all images
+
+# Output settings
+output:
+  path: output/aredit
+  rerun_existing: false
+
+# Runtime settings
+runtime:
+  device: cuda
+  seed: 42
+  bf16: true
+  size: 512
+  pn: "1M"
+  cache_dir: /dev/shm
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: outputs/multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}
+  job:
+    chdir: false
