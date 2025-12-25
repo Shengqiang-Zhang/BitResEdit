@@ -512,6 +512,9 @@ class AREdit:
         """
         B = 1  # Only support batch size 1
 
+        # Store original input size for output resizing
+        _, _, input_H, input_W = image.shape
+
         # Set random seed if provided
         rng = None
         if seed is not None:
@@ -690,6 +693,11 @@ class AREdit:
         img = self.vae.decode(summed_codes.squeeze(-3))
         img = (img + 1) / 2  # [-1, 1] -> [0, 1]
         img = img.clamp(0, 1)
+
+        # Resize to match original input resolution if different
+        _, _, output_H, output_W = img.shape
+        if output_H != input_H or output_W != input_W:
+            img = F.interpolate(img, size=(input_H, input_W), mode="bilinear", align_corners=False)
 
         if return_intermediates:
             return img, intermediates

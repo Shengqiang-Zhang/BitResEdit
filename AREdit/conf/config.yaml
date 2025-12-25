@@ -14,7 +14,7 @@ data:
 
 # Output settings
 output:
-  path: output/aredit
+  path: output/aredit/cfg_gamma${edit.gamma}_threshold${edit.threshold}/
   rerun_existing: false
 
 # Runtime settings

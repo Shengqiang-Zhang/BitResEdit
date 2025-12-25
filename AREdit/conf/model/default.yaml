@@ -1,7 +1,8 @@
 # Model Configuration
-model_path: weights/infinity_2b_reg.pth
-vae_path: weights/infinity_vae_d32_reg.pth
-t5_path: weights/flan-t5-xl
+model_base_dir: ../EditInfinity/weights
+model_path: ${model.model_base_dir}/infinity_2b_reg.pth
+vae_path: ${model.model_base_dir}/infinity_vae_d32_reg.pth
+t5_path: ${model.model_base_dir}/flan-t5-xl
 
 # Model type settings
 model_type: infinity_2b

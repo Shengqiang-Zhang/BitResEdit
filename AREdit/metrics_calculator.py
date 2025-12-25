@@ -278,7 +278,9 @@ class MetricsCalculator:
         """Calculate PSNR between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert img_pred.shape == img_gt.shape, "Image shapes should be the same."
+        assert (
+            img_pred.shape == img_gt.shape
+        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -303,7 +305,9 @@ class MetricsCalculator:
         """Calculate LPIPS between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert img_pred.shape == img_gt.shape, "Image shapes should be the same."
+        assert (
+            img_pred.shape == img_gt.shape
+        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -329,7 +333,9 @@ class MetricsCalculator:
         """Calculate MSE between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert img_pred.shape == img_gt.shape, "Image shapes should be the same."
+        assert (
+            img_pred.shape == img_gt.shape
+        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -354,7 +360,9 @@ class MetricsCalculator:
         """Calculate SSIM between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert img_pred.shape == img_gt.shape, "Image shapes should be the same."
+        assert (
+            img_pred.shape == img_gt.shape
+        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -379,7 +387,9 @@ class MetricsCalculator:
         """Calculate structure distance using DINO-ViT features."""
         img_pred = np.array(img_pred).astype(np.float32)
         img_gt = np.array(img_gt).astype(np.float32)
-        assert img_pred.shape == img_gt.shape, "Image shapes should be the same."
+        assert (
+            img_pred.shape == img_gt.shape
+        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
