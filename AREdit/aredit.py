@@ -475,6 +475,7 @@ class AREdit:
         gamma: int = 4,
         threshold: float = 0.5,
         mask_mode: str = "tv",
+        reassemble_mode: str = "bit",
         negative_prompt: str = "",
         seed: Optional[int] = None,
         scale_schedule: Optional[List[Tuple[int, int, int]]] = None,
@@ -501,6 +502,8 @@ class AREdit:
             gamma: Number of initial scales to preserve (forces mask=0)
             threshold: Mask threshold (higher = smaller edit region)
             mask_mode: Distance metric for mask ("tv" or "kl")
+            reassemble_mode: Reassembling granularity ("bit" for bit-level per AREdit paper,
+                "token" for token-level with averaging over bits)
             negative_prompt: Negative prompt for CFG (empty string for unconditional)
             seed: Random seed for reproducibility
             scale_schedule: Optional custom scale schedule
@@ -618,17 +621,26 @@ class AREdit:
 
                 # Reshape for bit labels
                 if self.model.use_bit_label:
-                    gen_indices = gen_indices.reshape(B, -1, cache_entry.gt_indices.shape[-1])
+                    gen_indices = gen_indices.reshape(B, -1, cache_entry.gt_indices.shape[-1])  # [B, L*D] -> [B, L, D]
 
                 # Flatten GT indices to match generated shape
                 gt_flat = cache_entry.gt_indices.reshape(B, -1, cache_entry.gt_indices.shape[-1])
 
-                # Flatten mask to match
+                # Handle mask shape based on reassemble_mode
                 seq_len = gt_flat.shape[1]
+                num_bits = gt_flat.shape[-1]
                 if self.model.use_bit_label:
-                    # Mask is [B, L*D] for bit labels, need to reshape to [B, L]
-                    mask = mask.reshape(B, seq_len, -1).mean(dim=-1)  # Average over bits
-                    mask = (mask > 0.5).float()  # Re-threshold
+                    if reassemble_mode == "bit":
+                        # Bit-level reassembling (per AREdit paper)
+                        # Keep mask at [B, L, D] for per-bit decisions
+                        mask = mask.reshape(B, seq_len, num_bits)  # [B, L*D] -> [B, L, D]
+                    elif reassemble_mode == "token":
+                        # Token-level reassembling (alternative approach)
+                        # Average over bits and re-threshold for token-level decision
+                        mask = mask.reshape(B, seq_len, -1).mean(dim=-1)  # [B, L*D] -> [B, L]
+                        mask = (mask > 0.5).float()  # Re-threshold
+                    else:
+                        raise ValueError(f"Unknown reassemble_mode: {reassemble_mode}")
 
                 # Reassemble tokens
                 final_indices = self.reassemble_tokens(gt_flat, gen_indices, mask)
