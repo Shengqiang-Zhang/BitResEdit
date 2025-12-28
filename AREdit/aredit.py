@@ -397,6 +397,75 @@ class AREdit:
             scale_schedule=scale_schedule,
         )
 
+    @torch.no_grad()
+    def reconstruct_from_cache(
+        self,
+        cache: EditCache,
+    ) -> List[torch.Tensor]:
+        """
+        Reconstruct images at each scheduled scale from the cache.
+
+        This decodes the cached ground truth indices at each scale, returning
+        intermediate images that show the multi-scale reconstruction process.
+
+        Args:
+            cache: EditCache from cache_source_image containing GT indices
+
+        Returns:
+            List of image tensors [1, 3, H, W] in [0, 1], one per scale.
+            Each image represents the accumulated reconstruction up to that scale.
+        """
+        B = 1
+        scale_schedule = cache.scale_schedule
+
+        # Get VAE scale schedule
+        if self.model.apply_spatial_patchify:
+            vae_scale_schedule = [(pt, 2 * ph, 2 * pw) for pt, ph, pw in scale_schedule]
+        else:
+            vae_scale_schedule = scale_schedule
+
+        summed_codes = 0
+        reconstructed_images = []
+
+        for si, (pn, entry) in enumerate(zip(scale_schedule, cache.entries)):
+            gt_idx = entry.gt_indices
+
+            # Reshape indices for VAE: [B, H*W, D] -> [B, H, W, D]
+            idx_reshaped = gt_idx.reshape(B, pn[1], pn[2], -1)
+            if self.model.apply_spatial_patchify:
+                idx_reshaped = idx_reshaped.permute(0, 3, 1, 2)
+                idx_reshaped = F.pixel_shuffle(idx_reshaped, 2)
+                idx_reshaped = idx_reshaped.permute(0, 2, 3, 1)
+            idx_reshaped = idx_reshaped.unsqueeze(1)  # [B, 1, H, W, D]
+
+            # Convert bit indices to codes
+            codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+
+            # Accumulate codes with multi-scale upsampling
+            if si == 0:
+                summed_codes = codes
+            else:
+                summed_codes = summed_codes + F.interpolate(
+                    codes,
+                    size=vae_scale_schedule[-1],
+                    mode=self.vae.quantizer.z_interplote_up,
+                )
+
+            # Decode current accumulated codes to image
+            # Interpolate summed_codes to current VAE scale for decoding
+            current_codes = F.interpolate(
+                summed_codes,
+                size=vae_scale_schedule[si],
+                mode=self.vae.quantizer.z_interplote_up,
+            )
+            img = self.vae.decode(current_codes.squeeze(-3))  # [B, 3, H, W]
+            img = (img + 1) / 2  # [-1, 1] -> [0, 1]
+            img = img.clamp(0, 1)
+
+            reconstructed_images.append(img)
+
+        return reconstructed_images
+
     def compute_adaptive_mask(
         self,
         src_probs: torch.Tensor,
