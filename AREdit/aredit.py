@@ -398,7 +398,7 @@ class AREdit:
         )
 
     @torch.no_grad()
-    def reconstruct_from_cache(
+    def reconstruct_each_scale_from_cache(
         self,
         cache: EditCache,
     ) -> List[torch.Tensor]:
@@ -441,9 +441,14 @@ class AREdit:
             # Convert bit indices to codes
             codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
 
-            # Accumulate codes with multi-scale upsampling
+            # Accumulate codes with multi-scale upsampling (Consistent with Infinity)
+            # Always interpolate to the final scale for accumulation
             if si == 0:
-                summed_codes = codes
+                summed_codes = F.interpolate(
+                    codes,
+                    size=vae_scale_schedule[-1],
+                    mode=self.vae.quantizer.z_interplote_up,
+                )
             else:
                 summed_codes = summed_codes + F.interpolate(
                     codes,
@@ -451,8 +456,8 @@ class AREdit:
                     mode=self.vae.quantizer.z_interplote_up,
                 )
 
-            # Decode current accumulated codes to image
-            # Interpolate summed_codes to current VAE scale for decoding
+            # For visualization: Downsample accumulated codes to current scale
+            # This allows seeing the image at its "native" resolution for this step
             current_codes = F.interpolate(
                 summed_codes,
                 size=vae_scale_schedule[si],
