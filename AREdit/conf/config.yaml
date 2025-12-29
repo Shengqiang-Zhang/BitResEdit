@@ -15,6 +15,7 @@ data:
 # Output settings
 output:
   path: output/aredit/cfg_gamma${edit.gamma}_threshold${edit.threshold}/
+  path_for_evaluation: 
   include_timestamp_in_path: true
   debug_aim: false
   rerun_existing: false

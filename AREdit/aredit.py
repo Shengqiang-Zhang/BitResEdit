@@ -471,6 +471,81 @@ class AREdit:
 
         return reconstructed_images
 
+    @torch.no_grad()
+    def check_edited_images(
+        self,
+        intermediates: dict,
+        scale_schedule: List[Tuple[int, int, int]],
+    ) -> List[torch.Tensor]:
+        """
+        Reconstruct edited images at each scheduled scale from intermediates.
+
+        This decodes the final (reassembled) indices at each scale, returning
+        intermediate images that show the multi-scale editing process.
+
+        Args:
+            intermediates: Dictionary from edit() with return_intermediates=True,
+                containing 'final_indices' list of token indices at each scale.
+            scale_schedule: List of (t, h, w) tuples for multi-scale generation.
+
+        Returns:
+            List of image tensors [1, 3, H, W] in [0, 1], one per scale.
+            Each image represents the accumulated edited reconstruction up to that scale.
+        """
+        B = 1
+
+        # Get VAE scale schedule
+        if self.model.apply_spatial_patchify:
+            vae_scale_schedule = [(pt, 2 * ph, 2 * pw) for pt, ph, pw in scale_schedule]
+        else:
+            vae_scale_schedule = scale_schedule
+
+        final_indices_list = intermediates["final_indices"]
+        summed_codes = 0
+        reconstructed_images = []
+
+        for si, (pn, final_indices) in enumerate(zip(scale_schedule, final_indices_list)):
+            # Reshape indices for VAE: [B, L, D] -> [B, H, W, D]
+            idx_reshaped = final_indices.reshape(B, pn[1], pn[2], -1)
+            if self.model.apply_spatial_patchify:
+                idx_reshaped = idx_reshaped.permute(0, 3, 1, 2)
+                idx_reshaped = F.pixel_shuffle(idx_reshaped, 2)
+                idx_reshaped = idx_reshaped.permute(0, 2, 3, 1)
+            idx_reshaped = idx_reshaped.unsqueeze(1)  # [B, 1, H, W, D]
+
+            # Convert bit indices to codes
+            codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+
+            # Accumulate codes with multi-scale upsampling (Consistent with Infinity)
+            # Always interpolate to the final scale for accumulation
+            if si == 0:
+                summed_codes = F.interpolate(
+                    codes,
+                    size=vae_scale_schedule[-1],
+                    mode=self.vae.quantizer.z_interplote_up,
+                )
+            else:
+                summed_codes = summed_codes + F.interpolate(
+                    codes,
+                    size=vae_scale_schedule[-1],
+                    mode=self.vae.quantizer.z_interplote_up,
+                )
+
+            # For visualization: Downsample accumulated codes to current scale
+            # This allows seeing the image at its "native" resolution for this step
+            current_codes = F.interpolate(
+                summed_codes,
+                size=vae_scale_schedule[si],
+                mode=self.vae.quantizer.z_interplote_up,
+            )
+            img = self.vae.decode(current_codes.squeeze(-3))  # [B, 3, H, W]
+            img = (img + 1) / 2  # [-1, 1] -> [0, 1]
+            img = img.clamp(0, 1)
+
+            reconstructed_images.append(img)
+
+        return reconstructed_images
+
     def compute_adaptive_mask(
         self,
         src_probs: torch.Tensor,
@@ -626,13 +701,39 @@ class AREdit:
         tgt_text_cond = self.encode_text(target_prompt)
         tgt_cond_BD, tgt_cond_BD_gss, tgt_ca_kv = self._prepare_text_conditioning(tgt_text_cond)
 
-        # Prepare negative prompt for CFG
-        if cfg != 1.0:
+        # Prepare batched conditioning for CFG (following Infinity's autoregressive_infer_cfg)
+        # When CFG is enabled, we batch positive and negative together to share KV cache
+        use_cfg = cfg != 1.0
+        if use_cfg:
             neg_text_cond = self.encode_text(negative_prompt if negative_prompt else "")
             neg_cond_BD, neg_cond_BD_gss, neg_ca_kv = self._prepare_text_conditioning(neg_text_cond)
 
-        # Initialize generation
-        sos = tgt_cond_BD.unsqueeze(1).expand(B, 1, -1) + self.model.pos_start.expand(B, 1, -1)
+            # Batch positive and negative conditioning together
+            # This ensures they share the same KV cache during forward pass
+            bs = 2 * B  # batch size for CFG (positive + negative)
+
+            # Batch cond_BD_gss: [B, ...] -> [2B, ...]
+            batched_cond_BD_gss = torch.cat([tgt_cond_BD_gss, neg_cond_BD_gss], dim=0)
+            batched_cond_BD = torch.cat([tgt_cond_BD, neg_cond_BD], dim=0)
+
+            # Batch cross-attention KV
+            # ca_kv is (kv_compact, cu_seqlens, max_seqlen)
+            tgt_kv_compact, tgt_cu_seqlens, tgt_max_seqlen = tgt_ca_kv
+            neg_kv_compact, neg_cu_seqlens, neg_max_seqlen = neg_ca_kv
+
+            # Concatenate kv_compact and adjust cu_seqlens
+            batched_kv_compact = torch.cat([tgt_kv_compact, neg_kv_compact], dim=0)
+            batched_cu_seqlens = torch.cat([tgt_cu_seqlens, neg_cu_seqlens[1:] + tgt_cu_seqlens[-1]], dim=0)
+            batched_max_seqlen = max(tgt_max_seqlen, neg_max_seqlen)
+            batched_ca_kv = (batched_kv_compact, batched_cu_seqlens, batched_max_seqlen)
+        else:
+            bs = B
+            batched_cond_BD_gss = tgt_cond_BD_gss
+            batched_cond_BD = tgt_cond_BD
+            batched_ca_kv = tgt_ca_kv
+
+        # Initialize generation with batched SOS
+        sos = batched_cond_BD.unsqueeze(1).expand(bs, 1, -1) + self.model.pos_start.expand(bs, 1, -1)
         last_stage = sos.to(self.dtype)  # Cast to model dtype
 
         # Track intermediates if requested
@@ -653,22 +754,21 @@ class AREdit:
                 # Get cached entry
                 cache_entry = cache[si]
 
-                # Forward through blocks with target prompt
-                tgt_hidden = self._forward_blocks(last_stage, tgt_cond_BD_gss, tgt_ca_kv, scale_schedule, si)
-                tgt_logits = self._get_logits(tgt_hidden, tgt_cond_BD)
+                # Forward through blocks with batched conditioning
+                # Both positive and negative are processed together, sharing the KV cache
+                hidden = self._forward_blocks(last_stage, batched_cond_BD_gss, batched_ca_kv, scale_schedule, si)
+                logits = self._get_logits(hidden, batched_cond_BD)
 
-                # Apply CFG if enabled
-                if cfg != 1.0:
-                    # Need to reset KV cache and run negative forward
-                    self._enable_kv_caching(True)
-
-                    neg_hidden = self._forward_blocks(last_stage, neg_cond_BD_gss, neg_ca_kv, scale_schedule, si)
-                    neg_logits = self._get_logits(neg_hidden, neg_cond_BD)
+                # Apply CFG at the logits level (not with separate forward passes)
+                if use_cfg:
+                    # Split logits back to positive and negative
+                    tgt_logits = logits[:B]
+                    neg_logits = logits[B:]
 
                     # CFG: logits = neg + cfg * (tgt - neg)
                     logits_gen = neg_logits + cfg * (tgt_logits - neg_logits)
                 else:
-                    logits_gen = tgt_logits
+                    logits_gen = logits
 
                 # Handle bit labels
                 if self.model.use_bit_label:
@@ -759,6 +859,8 @@ class AREdit:
 
                     next_feat = next_feat.reshape(B, next_feat.shape[1], -1).permute(0, 2, 1)
                     last_stage = self.model.word_embed(self.model.norm0_ve(next_feat))
+                    # Repeat for both positive and negative branches when using CFG
+                    last_stage = last_stage.repeat(bs // B, 1, 1)
                 else:
                     # Last scale - add final codes
                     idx_reshaped = final_indices.reshape(B, pn[1], pn[2], -1)
