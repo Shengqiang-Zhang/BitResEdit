@@ -726,7 +726,7 @@ class AREdit:
                 intermediates["generated_indices"].append(gen_indices)
                 intermediates["final_indices"].append(final_indices)
 
-                print(f"Scale {si}: Change ratio = {change_ratio * 100:.2f}%")
+                print(f"Scale {si}: image resolution = {pn[1] * 16}x{pn[2] * 16}, Change ratio = {change_ratio * 100:.2f}%")
 
                 # Prepare next stage input
                 if si < len(scale_schedule) - 1:
@@ -783,6 +783,7 @@ class AREdit:
         # Resize to match original input resolution if different
         _, _, output_H, output_W = img.shape
         if output_H != input_H or output_W != input_W:
+            print(f"Output: Resizing image from {output_H}x{output_W} to {input_H}x{input_W}")
             img = F.interpolate(img, size=(input_H, input_W), mode="bilinear", align_corners=False)
 
         if return_intermediates:
