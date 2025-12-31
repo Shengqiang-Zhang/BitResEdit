@@ -12,11 +12,13 @@ uses three key components:
 """
 
 from .aredit import AREdit
+from .cam_edit import CAMEdit
 from .metrics_calculator import MetricsCalculator, mask_decode
 from .utils import compute_tv_distance, load_image, save_image
 
 __all__ = [
     "AREdit",
+    "CAMEdit",
     "load_image",
     "save_image",
     "compute_tv_distance",
