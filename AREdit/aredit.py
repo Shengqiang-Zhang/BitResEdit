@@ -369,13 +369,10 @@ class AREdit:
                     # Convert to codes
                     codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
 
-                    # Accumulate codes
-                    if si == 0:
-                        summed_codes = codes
-                    else:
-                        summed_codes = summed_codes + F.interpolate(
-                            codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
-                        )
+                    # Always interpolate to final size before accumulation (matching Infinity's pattern)
+                    summed_codes = summed_codes + F.interpolate(
+                        codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
+                    )
 
                     # Interpolate to next scale
                     next_size = vae_scale_schedule[si + 1]
@@ -841,13 +838,10 @@ class AREdit:
                     # Convert to codes
                     codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
 
-                    # Accumulate codes
-                    if si == 0:
-                        summed_codes = codes
-                    else:
-                        summed_codes = summed_codes + F.interpolate(
-                            codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
-                        )
+                    # Always interpolate to final size before accumulation (matching Infinity's pattern)
+                    summed_codes = summed_codes + F.interpolate(
+                        codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
+                    )
 
                     # Interpolate to next scale
                     next_size = vae_scale_schedule[si + 1]
