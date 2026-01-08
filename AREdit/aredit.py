@@ -227,19 +227,20 @@ class AREdit:
         if self.model.use_flex_attn:
             attn_fn = self.model.attn_fn_compile_dict.get(tuple(scale_schedule[: (scale_idx + 1)]), None)
 
-        # Run through block chunks
+        # Run through blocks
+        # Handle both cases: num_block_chunks == 1 (uses self.blocks) and > 1 (uses self.block_chunks)
         feat = x
         with torch.amp.autocast("cuda", dtype=self.dtype):
-            for block_idx, block_chunk in enumerate(self.model.block_chunks):
-                # Add level embedding
-                if self.model.add_lvl_embeding_only_first_block and block_idx == 0:
-                    feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
-                if not self.model.add_lvl_embeding_only_first_block:
-                    feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+            if self.model.num_block_chunks == 1:
+                # When num_block_chunks == 1, model uses self.blocks (flat ModuleList)
+                for block_idx, block in enumerate(self.model.blocks):
+                    # Add level embedding
+                    if self.model.add_lvl_embeding_only_first_block and block_idx == 0:
+                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+                    if not self.model.add_lvl_embeding_only_first_block:
+                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
 
-                # Run through each module in the chunk
-                for module in block_chunk.module:
-                    feat = module(
+                    feat = block(
                         x=feat,
                         cond_BD=cond_BD_gss,
                         ca_kv=ca_kv,
@@ -249,6 +250,27 @@ class AREdit:
                         rope2d_freqs_grid=self.model.rope2d_freqs_grid,
                         scale_ind=scale_idx,
                     )
+            else:
+                # When num_block_chunks > 1, model uses self.block_chunks (MultipleLayers wrappers)
+                for block_idx, block_chunk in enumerate(self.model.block_chunks):
+                    # Add level embedding
+                    if self.model.add_lvl_embeding_only_first_block and block_idx == 0:
+                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+                    if not self.model.add_lvl_embeding_only_first_block:
+                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+
+                    # Run through each module in the chunk
+                    for module in block_chunk.module:
+                        feat = module(
+                            x=feat,
+                            cond_BD=cond_BD_gss,
+                            ca_kv=ca_kv,
+                            attn_bias_or_two_vector=None,
+                            attn_fn=attn_fn,
+                            scale_schedule=scale_schedule,
+                            rope2d_freqs_grid=self.model.rope2d_freqs_grid,
+                            scale_ind=scale_idx,
+                        )
 
         return feat
 
