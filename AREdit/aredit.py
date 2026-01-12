@@ -447,22 +447,28 @@ class AREdit:
         )
 
     @torch.no_grad()
-    def reconstruct_each_scale_from_cache(
+    def reconstruct_from_source_cache(
         self,
-        cache: EditCache,
-    ) -> List[torch.Tensor]:
+        cache,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """
-        Reconstruct images at each scheduled scale from the cache.
+        Reconstruct the original image from the source cache.
 
-        This decodes the cached ground truth indices at each scale, returning
-        intermediate images that show the multi-scale reconstruction process.
+        This decodes the cached ground truth indices from all scales to
+        reconstruct the original source image that was cached.
+
+        Works with any cache type that has:
+        - scale_schedule: List[Tuple[int, int, int]]
+        - entries: List with .gt_indices attribute
 
         Args:
-            cache: EditCache from cache_source_image containing GT indices
+            cache: Cache object (EditCache, AVSICache, RobustCache, etc.)
+                   containing GT indices from source image caching
 
         Returns:
-            List of image tensors [1, 3, H, W] in [0, 1], one per scale.
-            Each image represents the accumulated reconstruction up to that scale.
+            Tuple of:
+            - final_image: Reconstructed image tensor [1, 3, H, W] in [0, 1]
+            - scale_images: List of images at each scale [1, 3, H_s, W_s] in [0, 1]
         """
         B = 1
         scale_schedule = cache.scale_schedule
@@ -474,7 +480,7 @@ class AREdit:
             vae_scale_schedule = scale_schedule
 
         summed_codes = 0
-        reconstructed_images = []
+        scale_images = []
 
         for si, (pn, entry) in enumerate(zip(scale_schedule, cache.entries)):
             gt_idx = entry.gt_indices
@@ -492,8 +498,7 @@ class AREdit:
                 idx_reshaped, label_type="bit_label"
             )
 
-            # Accumulate codes with multi-scale upsampling (Consistent with Infinity)
-            # Always interpolate to the final scale for accumulation
+            # Accumulate codes with multi-scale upsampling
             if si == 0:
                 summed_codes = F.interpolate(
                     codes,
@@ -507,20 +512,23 @@ class AREdit:
                     mode=self.vae.quantizer.z_interplote_up,
                 )
 
-            # For visualization: Downsample accumulated codes to current scale
-            # This allows seeing the image at its "native" resolution for this step
+            # Decode image at current scale
             current_codes = F.interpolate(
                 summed_codes,
                 size=vae_scale_schedule[si],
                 mode=self.vae.quantizer.z_interplote_up,
             )
-            img = self.vae.decode(current_codes.squeeze(-3))  # [B, 3, H, W]
-            img = (img + 1) / 2  # [-1, 1] -> [0, 1]
-            img = img.clamp(0, 1)
+            scale_img = self.vae.decode(current_codes.squeeze(-3))
+            scale_img = (scale_img + 1) / 2
+            scale_img = scale_img.clamp(0, 1)
+            scale_images.append(scale_img)
 
-            reconstructed_images.append(img)
+        # Decode final full-resolution image
+        final_img = self.vae.decode(summed_codes.squeeze(-3))  # [B, 3, H, W]
+        final_img = (final_img + 1) / 2  # [-1, 1] -> [0, 1]
+        final_img = final_img.clamp(0, 1)
 
-        return reconstructed_images
+        return final_img, scale_images
 
     @torch.no_grad()
     def check_edited_images(
