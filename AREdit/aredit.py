@@ -59,7 +59,7 @@ class AREdit:
         >>> from AREdit import AREdit, load_image
         >>> editor = AREdit(model, vae, text_encoder, tokenizer)
         >>> image = load_image("dog.jpg")
-        >>> result = editor.edit(
+        >>> result = editor.edit_image(
         ...     image,
         ...     source_prompt="a photo of a dog",
         ...     target_prompt="a photo of a cat",
@@ -123,7 +123,9 @@ class AREdit:
         mask = tokens.attention_mask.to(self.device)
 
         with torch.no_grad():
-            text_features = self.text_encoder(input_ids=input_ids, attention_mask=mask)["last_hidden_state"].float()
+            text_features = self.text_encoder(input_ids=input_ids, attention_mask=mask)[
+                "last_hidden_state"
+            ].float()
 
         lens: List[int] = mask.sum(dim=-1).tolist()
         cu_seqlens = F.pad(mask.sum(dim=-1).to(dtype=torch.int32).cumsum_(0), (1, 0))
@@ -154,7 +156,9 @@ class AREdit:
 
         # Normalize and project
         kv_compact_norm = self.model.text_norm(kv_compact)
-        cond_BD = self.model.text_proj_for_sos((kv_compact_norm, cu_seqlens, max_seqlen))
+        cond_BD = self.model.text_proj_for_sos(
+            (kv_compact_norm, cu_seqlens, max_seqlen)
+        )
         kv_compact_proj = self.model.text_proj_for_ca(kv_compact_norm)
         ca_kv = (kv_compact_proj, cu_seqlens, max_seqlen)
 
@@ -225,7 +229,9 @@ class AREdit:
         # Get attention function if using flex attention
         attn_fn = None
         if self.model.use_flex_attn:
-            attn_fn = self.model.attn_fn_compile_dict.get(tuple(scale_schedule[: (scale_idx + 1)]), None)
+            attn_fn = self.model.attn_fn_compile_dict.get(
+                tuple(scale_schedule[: (scale_idx + 1)]), None
+            )
 
         # Run through blocks
         # Handle both cases: num_block_chunks == 1 (uses self.blocks) and > 1 (uses self.block_chunks)
@@ -236,9 +242,13 @@ class AREdit:
                 for block_idx, block in enumerate(self.model.blocks):
                     # Add level embedding
                     if self.model.add_lvl_embeding_only_first_block and block_idx == 0:
-                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+                        feat = self.model.add_lvl_embeding(
+                            feat, scale_idx, scale_schedule
+                        )
                     if not self.model.add_lvl_embeding_only_first_block:
-                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+                        feat = self.model.add_lvl_embeding(
+                            feat, scale_idx, scale_schedule
+                        )
 
                     feat = block(
                         x=feat,
@@ -255,9 +265,13 @@ class AREdit:
                 for block_idx, block_chunk in enumerate(self.model.block_chunks):
                     # Add level embedding
                     if self.model.add_lvl_embeding_only_first_block and block_idx == 0:
-                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+                        feat = self.model.add_lvl_embeding(
+                            feat, scale_idx, scale_schedule
+                        )
                     if not self.model.add_lvl_embeding_only_first_block:
-                        feat = self.model.add_lvl_embeding(feat, scale_idx, scale_schedule)
+                        feat = self.model.add_lvl_embeding(
+                            feat, scale_idx, scale_schedule
+                        )
 
                     # Run through each module in the chunk
                     for module in block_chunk.module:
@@ -327,7 +341,9 @@ class AREdit:
 
         # Encode source text
         src_text_cond = self.encode_text(source_prompt)
-        src_cond_BD, src_cond_BD_gss, src_ca_kv = self._prepare_text_conditioning(src_text_cond)
+        src_cond_BD, src_cond_BD_gss, src_ca_kv = self._prepare_text_conditioning(
+            src_text_cond
+        )
 
         # Get ground truth indices from image
         gt_bit_indices = self._get_gt_indices(image, scale_schedule)
@@ -342,7 +358,9 @@ class AREdit:
             vae_scale_schedule = scale_schedule
 
         # Initialize hidden state with SOS token
-        sos = src_cond_BD.unsqueeze(1).expand(B, 1, -1) + self.model.pos_start.expand(B, 1, -1)
+        sos = src_cond_BD.unsqueeze(1).expand(B, 1, -1) + self.model.pos_start.expand(
+            B, 1, -1
+        )
         last_stage = sos.to(self.dtype)  # Cast to model dtype
 
         # Enable KV caching
@@ -353,7 +371,9 @@ class AREdit:
         try:
             for si, pn in enumerate(scale_schedule):
                 # Forward through blocks
-                hidden = self._forward_blocks(last_stage, src_cond_BD_gss, src_ca_kv, scale_schedule, si)
+                hidden = self._forward_blocks(
+                    last_stage, src_cond_BD_gss, src_ca_kv, scale_schedule, si
+                )
 
                 # Get logits and probabilities
                 logits = self._get_logits(hidden, src_cond_BD)
@@ -389,22 +409,32 @@ class AREdit:
                     idx_reshaped = idx_reshaped.unsqueeze(1)
 
                     # Convert to codes
-                    codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+                    codes = self.vae.quantizer.lfq.indices_to_codes(
+                        idx_reshaped, label_type="bit_label"
+                    )
 
                     # Always interpolate to final size before accumulation (matching Infinity's pattern)
                     summed_codes = summed_codes + F.interpolate(
-                        codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
+                        codes,
+                        size=vae_scale_schedule[-1],
+                        mode=self.vae.quantizer.z_interplote_up,
                     )
 
                     # Interpolate to next scale
                     next_size = vae_scale_schedule[si + 1]
-                    next_feat = F.interpolate(summed_codes, size=next_size, mode=self.vae.quantizer.z_interplote_up)
+                    next_feat = F.interpolate(
+                        summed_codes,
+                        size=next_size,
+                        mode=self.vae.quantizer.z_interplote_up,
+                    )
                     next_feat = next_feat.squeeze(-3)
 
                     if self.model.apply_spatial_patchify:
                         next_feat = F.pixel_unshuffle(next_feat, 2)
 
-                    next_feat = next_feat.reshape(B, next_feat.shape[1], -1).permute(0, 2, 1)
+                    next_feat = next_feat.reshape(B, next_feat.shape[1], -1).permute(
+                        0, 2, 1
+                    )
                     last_stage = self.model.word_embed(self.model.norm0_ve(next_feat))
 
         finally:
@@ -458,7 +488,9 @@ class AREdit:
             idx_reshaped = idx_reshaped.unsqueeze(1)  # [B, 1, H, W, D]
 
             # Convert bit indices to codes
-            codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+            codes = self.vae.quantizer.lfq.indices_to_codes(
+                idx_reshaped, label_type="bit_label"
+            )
 
             # Accumulate codes with multi-scale upsampling (Consistent with Infinity)
             # Always interpolate to the final scale for accumulation
@@ -523,7 +555,9 @@ class AREdit:
         summed_codes = 0
         reconstructed_images = []
 
-        for si, (pn, final_indices) in enumerate(zip(scale_schedule, final_indices_list)):
+        for si, (pn, final_indices) in enumerate(
+            zip(scale_schedule, final_indices_list)
+        ):
             # Reshape indices for VAE: [B, L, D] -> [B, H, W, D]
             idx_reshaped = final_indices.reshape(B, pn[1], pn[2], -1)
             if self.model.apply_spatial_patchify:
@@ -533,7 +567,9 @@ class AREdit:
             idx_reshaped = idx_reshaped.unsqueeze(1)  # [B, 1, H, W, D]
 
             # Convert bit indices to codes
-            codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+            codes = self.vae.quantizer.lfq.indices_to_codes(
+                idx_reshaped, label_type="bit_label"
+            )
 
             # Accumulate codes with multi-scale upsampling (Consistent with Infinity)
             # Always interpolate to the final scale for accumulation
@@ -631,7 +667,7 @@ class AREdit:
         return mask * generated_tokens + (1 - mask) * cached_tokens
 
     @torch.no_grad()
-    def edit(
+    def edit_image(
         self,
         image: torch.Tensor,
         source_prompt: str,
@@ -718,14 +754,18 @@ class AREdit:
 
         # Encode target and negative prompts
         tgt_text_cond = self.encode_text(target_prompt)
-        tgt_cond_BD, tgt_cond_BD_gss, tgt_ca_kv = self._prepare_text_conditioning(tgt_text_cond)
+        tgt_cond_BD, tgt_cond_BD_gss, tgt_ca_kv = self._prepare_text_conditioning(
+            tgt_text_cond
+        )
 
         # Prepare batched conditioning for CFG (following Infinity's autoregressive_infer_cfg)
         # When CFG is enabled, we batch positive and negative together to share KV cache
         use_cfg = cfg != 1.0
         if use_cfg:
             neg_text_cond = self.encode_text(negative_prompt if negative_prompt else "")
-            neg_cond_BD, neg_cond_BD_gss, neg_ca_kv = self._prepare_text_conditioning(neg_text_cond)
+            neg_cond_BD, neg_cond_BD_gss, neg_ca_kv = self._prepare_text_conditioning(
+                neg_text_cond
+            )
 
             # Batch positive and negative conditioning together
             # This ensures they share the same KV cache during forward pass
@@ -742,7 +782,9 @@ class AREdit:
 
             # Concatenate kv_compact and adjust cu_seqlens
             batched_kv_compact = torch.cat([tgt_kv_compact, neg_kv_compact], dim=0)
-            batched_cu_seqlens = torch.cat([tgt_cu_seqlens, neg_cu_seqlens[1:] + tgt_cu_seqlens[-1]], dim=0)
+            batched_cu_seqlens = torch.cat(
+                [tgt_cu_seqlens, neg_cu_seqlens[1:] + tgt_cu_seqlens[-1]], dim=0
+            )
             batched_max_seqlen = max(tgt_max_seqlen, neg_max_seqlen)
             batched_ca_kv = (batched_kv_compact, batched_cu_seqlens, batched_max_seqlen)
         else:
@@ -752,7 +794,9 @@ class AREdit:
             batched_ca_kv = tgt_ca_kv
 
         # Initialize generation with batched SOS
-        sos = batched_cond_BD.unsqueeze(1).expand(bs, 1, -1) + self.model.pos_start.expand(bs, 1, -1)
+        sos = batched_cond_BD.unsqueeze(1).expand(
+            bs, 1, -1
+        ) + self.model.pos_start.expand(bs, 1, -1)
         last_stage = sos.to(self.dtype)  # Cast to model dtype
 
         # Track intermediates if requested
@@ -775,7 +819,9 @@ class AREdit:
 
                 # Forward through blocks with batched conditioning
                 # Both positive and negative are processed together, sharing the KV cache
-                hidden = self._forward_blocks(last_stage, batched_cond_BD_gss, batched_ca_kv, scale_schedule, si)
+                hidden = self._forward_blocks(
+                    last_stage, batched_cond_BD_gss, batched_ca_kv, scale_schedule, si
+                )
                 logits = self._get_logits(hidden, batched_cond_BD)
 
                 # Apply CFG at the logits level (not with separate forward passes)
@@ -803,21 +849,29 @@ class AREdit:
                 src_probs = cache_entry.src_probs
 
                 # Compute divergence-based mask
-                mask = self.compute_adaptive_mask(src_probs, tgt_probs, threshold=threshold, mode=mask_mode)
+                mask = self.compute_adaptive_mask(
+                    src_probs, tgt_probs, threshold=threshold, mode=mask_mode
+                )
 
                 # Force preserve for first gamma scales
                 if si < gamma:
                     mask = torch.zeros_like(mask)
 
                 # Sample new tokens from target distribution
-                gen_indices = sample_from_logits(logits_gen, top_k=top_k, top_p=top_p, temperature=1.0, rng=rng)
+                gen_indices = sample_from_logits(
+                    logits_gen, top_k=top_k, top_p=top_p, temperature=1.0, rng=rng
+                )
 
                 # Reshape for bit labels
                 if self.model.use_bit_label:
-                    gen_indices = gen_indices.reshape(B, -1, cache_entry.gt_indices.shape[-1])  # [B, L*D] -> [B, L, D]
+                    gen_indices = gen_indices.reshape(
+                        B, -1, cache_entry.gt_indices.shape[-1]
+                    )  # [B, L*D] -> [B, L, D]
 
                 # Flatten GT indices to match generated shape
-                gt_flat = cache_entry.gt_indices.reshape(B, -1, cache_entry.gt_indices.shape[-1])
+                gt_flat = cache_entry.gt_indices.reshape(
+                    B, -1, cache_entry.gt_indices.shape[-1]
+                )
 
                 # Handle mask shape based on reassemble_mode
                 seq_len = gt_flat.shape[1]
@@ -826,11 +880,15 @@ class AREdit:
                     if reassemble_mode == "bit":
                         # Bit-level reassembling (per AREdit paper)
                         # Keep mask at [B, L, D] for per-bit decisions
-                        mask = mask.reshape(B, seq_len, num_bits)  # [B, L*D] -> [B, L, D]
+                        mask = mask.reshape(
+                            B, seq_len, num_bits
+                        )  # [B, L*D] -> [B, L, D]
                     elif reassemble_mode == "token":
                         # Token-level reassembling (alternative approach)
                         # Average over bits and re-threshold for token-level decision
-                        mask = mask.reshape(B, seq_len, -1).mean(dim=-1)  # [B, L*D] -> [B, L]
+                        mask = mask.reshape(B, seq_len, -1).mean(
+                            dim=-1
+                        )  # [B, L*D] -> [B, L]
                         mask = (mask > 0.5).float()  # Re-threshold
                     else:
                         raise ValueError(f"Unknown reassemble_mode: {reassemble_mode}")
@@ -845,7 +903,10 @@ class AREdit:
                 intermediates["generated_indices"].append(gen_indices)
                 intermediates["final_indices"].append(final_indices)
 
-                print(f"Scale {si}: image resolution = {pn[1] * 16}x{pn[2] * 16}, Change ratio = {change_ratio * 100:.2f}%")
+                print(
+                    f"Scale {si}: image resolution = {pn[1] * 16}x{pn[2] * 16}, Change"
+                    f" ratio = {change_ratio * 100:.2f}%"
+                )
 
                 # Prepare next stage input
                 if si < len(scale_schedule) - 1:
@@ -858,22 +919,32 @@ class AREdit:
                     idx_reshaped = idx_reshaped.unsqueeze(1)
 
                     # Convert to codes
-                    codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+                    codes = self.vae.quantizer.lfq.indices_to_codes(
+                        idx_reshaped, label_type="bit_label"
+                    )
 
                     # Always interpolate to final size before accumulation (matching Infinity's pattern)
                     summed_codes = summed_codes + F.interpolate(
-                        codes, size=vae_scale_schedule[-1], mode=self.vae.quantizer.z_interplote_up
+                        codes,
+                        size=vae_scale_schedule[-1],
+                        mode=self.vae.quantizer.z_interplote_up,
                     )
 
                     # Interpolate to next scale
                     next_size = vae_scale_schedule[si + 1]
-                    next_feat = F.interpolate(summed_codes, size=next_size, mode=self.vae.quantizer.z_interplote_up)
+                    next_feat = F.interpolate(
+                        summed_codes,
+                        size=next_size,
+                        mode=self.vae.quantizer.z_interplote_up,
+                    )
                     next_feat = next_feat.squeeze(-3)
 
                     if self.model.apply_spatial_patchify:
                         next_feat = F.pixel_unshuffle(next_feat, 2)
 
-                    next_feat = next_feat.reshape(B, next_feat.shape[1], -1).permute(0, 2, 1)
+                    next_feat = next_feat.reshape(B, next_feat.shape[1], -1).permute(
+                        0, 2, 1
+                    )
                     last_stage = self.model.word_embed(self.model.norm0_ve(next_feat))
                     # Repeat for both positive and negative branches when using CFG
                     last_stage = last_stage.repeat(bs // B, 1, 1)
@@ -886,7 +957,9 @@ class AREdit:
                         idx_reshaped = idx_reshaped.permute(0, 2, 3, 1)
                     idx_reshaped = idx_reshaped.unsqueeze(1)
 
-                    codes = self.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+                    codes = self.vae.quantizer.lfq.indices_to_codes(
+                        idx_reshaped, label_type="bit_label"
+                    )
                     summed_codes = summed_codes + codes
 
         finally:
@@ -901,8 +974,13 @@ class AREdit:
         # Resize to match original input resolution if different
         _, _, output_H, output_W = img.shape
         if output_H != input_H or output_W != input_W:
-            print(f"Output: Resizing image from {output_H}x{output_W} to {input_H}x{input_W}")
-            img = F.interpolate(img, size=(input_H, input_W), mode="bilinear", align_corners=False)
+            print(
+                f"Output: Resizing image from {output_H}x{output_W} to"
+                f" {input_H}x{input_W}"
+            )
+            img = F.interpolate(
+                img, size=(input_H, input_W), mode="bilinear", align_corners=False
+            )
 
         if return_intermediates:
             return img, intermediates
