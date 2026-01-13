@@ -1,0 +1,22 @@
+# Editing Hyperparameters (shared across methods)
+cfg: 3.0           # Classifier-free guidance scale
+tau: 1.0           # Sampling temperature
+top_k: 900         # Top-k sampling parameter
+top_p: 0.97        # Nucleus sampling threshold
+negative_prompt: ""  # Negative prompt for CFG
+
+# AREdit-specific parameters
+gamma: 4           # Number of initial scales to preserve
+threshold: 0.5     # Mask threshold for edit regions
+mask_mode: tv      # Distance metric: "tv" or "kl"
+reassemble_mode: bit  # Reassembling granularity: "bit" (per AREdit paper) or "token" (average over bits)
+
+# AVSIRobustEdit-specific parameters
+enable_mask_tracking: true   # Enable adaptive mask tracking
+enable_dma: true             # Enable Soft-DMA penalty injection
+enable_kvh: true             # Enable KV hijacking for cross-attention
+enable_head_selection: true  # Enable head selection for attention
+mask_threshold: 0.5          # Threshold for edit mask
+min_mask_ratio: 0.01         # Minimum mask ratio
+freeze_background_until: null  # Scale index until which to freeze background (null = disabled)
+

@@ -5,6 +5,9 @@ defaults:
   - logging: default
   - _self_
 
+# Editing method: "aredit" or "avsi_robust"
+method: aredit
+
 # Data paths
 data:
   path: data/PIE-Bench_v1
@@ -14,7 +17,7 @@ data:
 
 # Output settings
 output:
-  path: output/aredit/cfg_gamma${edit.gamma}_threshold${edit.threshold}/
+  path: output/${method}/
   path_for_evaluation: 
   include_timestamp_in_path: true
   debug_aim: false
@@ -28,6 +31,21 @@ runtime:
   size: 512
   pn: "1M"
   cache_dir: /dev/shm
+
+# AVSI-Robust specific constructor parameters (used when method=avsi_robust)
+avsi_robust:
+  # Mask tracking params
+  mask_alpha: 0.7
+  mask_beta: 0.3
+  # DMA params
+  dma_base_strength: 0.5
+  dma_decay_type: cosine
+  # KVH params
+  kvh_strength: 1.0
+  kvh_style_start: 0.6
+  kvh_style_end: 0.9
+  # Head selection
+  enable_head_selection: true
 
 # Hydra settings
 hydra:
