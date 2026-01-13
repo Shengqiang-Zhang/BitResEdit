@@ -36,9 +36,15 @@ runtime:
 avsi_robust:
   # Mask tracking params
   mask_alpha: 0.7
-  mask_beta: 0.3
-  # DMA params
-  dma_base_strength: 0.5
+  mask_initial_weight: 0.9
+  mask_final_weight: 0.1
+  mask_decay_type: cosine
+  mask_blur_sigma: 0.8
+  # Soft-DMA params
+  dma_lambda_start: 6.0
+  dma_lambda_end: 2.0
+  dma_mu_start: 0.8
+  dma_mu_end: 0.2
   dma_decay_type: cosine
   # KVH params
   kvh_strength: 1.0
