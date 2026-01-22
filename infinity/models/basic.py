@@ -444,12 +444,20 @@ class CrossAttention(nn.Module):
 
         :return: shaped as (batch, seq_len, Q_dim)
         """
-        kv_compact, cu_seqlens_k, max_seqlen_k = ca_kv
+        # Support optional projected KV override for K-only mixing.
+        if isinstance(ca_kv, tuple) and len(ca_kv) == 4:
+            kv_compact, cu_seqlens_k, max_seqlen_k, kv_proj = ca_kv
+        else:
+            kv_compact, cu_seqlens_k, max_seqlen_k = ca_kv
+            kv_proj = None
         N = kv_compact.shape[0]
 
-        kv_compact = F.linear(kv_compact, weight=self.mat_kv.weight, bias=torch.cat((self.zero_k_bias, self.v_bias))).view(
-            N, 2, self.num_heads, self.head_dim
-        )  # NC => N2Hc
+        if kv_proj is None:
+            kv_proj = F.linear(
+                kv_compact,
+                weight=self.mat_kv.weight,
+                bias=torch.cat((self.zero_k_bias, self.v_bias)),
+            ).view(N, 2, self.num_heads, self.head_dim)  # NC => N2Hc
         # attn_bias = xformers.ops.fmha.BlockDiagonalMask.from_seqlens
 
         if not self.for_attn_pool:
@@ -462,19 +470,19 @@ class CrossAttention(nn.Module):
 
         if self.cos_attn:  # always False
             scale_mul = self.scale_mul_1H1.clamp_max(self.max_scale_mul).exp()
-            k, v = kv_compact.unbind(dim=1)
+            k, v = kv_proj.unbind(dim=1)
             q_compact = F.normalize(q_compact, dim=-1).mul(scale_mul)
             k = F.normalize(k, dim=-1)
-            kv_compact = torch.stack((k, v), dim=1)
+            kv_proj = torch.stack((k, v), dim=1)
 
         q_compact = q_compact.contiguous()
-        kv_compact = kv_compact.contiguous()
+        kv_proj = kv_proj.contiguous()
 
         cu_seqlens_q = torch.arange(0, Lq * (B + 1), Lq, dtype=torch.int32, device=q_compact.device)
         if q_compact.dtype == torch.float32:  # todo: fp16 or bf16?
             oup = flash_attn_varlen_kvpacked_func(
                 q=q_compact.to(dtype=torch.bfloat16),
-                kv=kv_compact.to(dtype=torch.bfloat16),
+                kv=kv_proj.to(dtype=torch.bfloat16),
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_k=cu_seqlens_k,
                 max_seqlen_q=Lq,
@@ -486,7 +494,7 @@ class CrossAttention(nn.Module):
         else:
             oup = flash_attn_varlen_kvpacked_func(
                 q=q_compact,
-                kv=kv_compact,
+                kv=kv_proj,
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_k=cu_seqlens_k,
                 max_seqlen_q=Lq,
