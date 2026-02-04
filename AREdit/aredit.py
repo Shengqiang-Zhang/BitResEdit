@@ -129,6 +129,8 @@ class _RefinedCrossAttention(nn.Module):
                 return attn_weights
         if self.state.cached_attn is None or self.state.token_map is None:
             return attn_weights
+        if self.state.scale_idx >= len(self.state.cached_attn):
+            return attn_weights
 
         cached = self.state.cached_attn[self.state.scale_idx]
         if cached is None:
