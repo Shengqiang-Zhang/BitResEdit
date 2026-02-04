@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 from .utils import compute_tv_distance, sample_from_logits
 
@@ -30,6 +31,7 @@ class CacheEntry:
     gt_indices: torch.Tensor  # Ground truth token indices from original image
     src_probs: torch.Tensor  # Probability distribution with source prompt
     src_logits: torch.Tensor  # Logits with source prompt
+    src_attn_map: Optional[torch.Tensor] = None
     src_cross_attn_maps: Optional[Dict[int, torch.Tensor]] = None
     tgt_cross_attn_maps: Optional[Dict[int, torch.Tensor]] = None
     scale_h: int = 0
@@ -49,11 +51,238 @@ class EditCache:
     target_tokens: List[str] = field(default_factory=list)
 
     def __len__(self):
+        # Return number of cached scales.
         return len(self.entries)
 
     def __getitem__(self, idx):
+        # Index into cached entries by scale index.
         return self.entries[idx]
 
+
+@dataclass
+class _AttentionRefineState:
+    """Runtime state for attention refinement."""
+    # Carry per-scale caches and alignment used by refined cross-attention.
+
+    enabled: bool = False
+    capture: bool = False
+    scale_idx: int = 0
+    scale_schedule: Optional[List[Tuple[int, int, int]]] = None
+    apply_scales: Optional[List[bool]] = None
+    max_resolution: int = 16
+    token_map: Optional[List[int]] = None
+    apply_batch_indices: Optional[List[int]] = None
+    cached_attn: Optional[List[Optional[torch.Tensor]]] = None
+    attn_sum: Optional[List[Optional[torch.Tensor]]] = None
+    attn_count: Optional[List[int]] = None
+
+
+class _RefinedCrossAttention(nn.Module):
+    """Cross-attention wrapper that captures and refines attention maps."""
+    # Wrap CrossAttention to optionally override attention weights per the paper.
+
+    def __init__(self, base: nn.Module, state: _AttentionRefineState):
+        # Initialize the wrapper with a base attention module and shared state.
+        super().__init__()
+        self.base = base
+        self.ca = base
+        self.state = state
+
+    def _should_use_manual_attention(self) -> bool:
+        # Decide when to bypass flash attention for capture/refinement.
+        if self.state.capture:
+            return True
+        if not self.state.enabled:
+            return False
+        if self.state.apply_scales is None:
+            return True
+        if self.state.scale_idx >= len(self.state.apply_scales):
+            return False
+        return self.state.apply_scales[self.state.scale_idx]
+
+    def _accumulate_attention(self, attn_mean: torch.Tensor) -> None:
+        # Aggregate head-averaged attention maps across layers per scale.
+        if self.state.attn_sum is None or self.state.attn_count is None:
+            return
+        scale_idx = self.state.scale_idx
+        if scale_idx >= len(self.state.attn_sum):
+            return
+        if self.state.attn_sum[scale_idx] is None:
+            self.state.attn_sum[scale_idx] = attn_mean.detach().clone()
+            self.state.attn_count[scale_idx] = 1
+        else:
+            self.state.attn_sum[scale_idx] = (
+                self.state.attn_sum[scale_idx] + attn_mean.detach()
+            )
+            self.state.attn_count[scale_idx] += 1
+
+    def _apply_attention_refinement(
+        self, attn_weights: torch.Tensor, seq_lens: List[int]
+    ) -> torch.Tensor:
+        # Replace target attention columns with cached source columns.
+        if not self.state.enabled:
+            return attn_weights
+        if self.state.apply_scales is not None:
+            if self.state.scale_idx >= len(self.state.apply_scales):
+                return attn_weights
+            if not self.state.apply_scales[self.state.scale_idx]:
+                return attn_weights
+        if self.state.cached_attn is None or self.state.token_map is None:
+            return attn_weights
+
+        cached = self.state.cached_attn[self.state.scale_idx]
+        if cached is None:
+            return attn_weights
+
+        if cached.dim() == 2:
+            cached = cached.unsqueeze(0)
+        cached = cached.to(device=attn_weights.device, dtype=attn_weights.dtype)
+
+        token_map = self.state.token_map
+        batch_indices = self.state.apply_batch_indices or [0]
+
+        _, _, Lq, _ = attn_weights.shape
+        if cached.shape[1] != Lq:
+            return attn_weights
+
+        for b in batch_indices:
+            if b >= attn_weights.shape[0]:
+                continue
+            tgt_len = seq_lens[b]
+            for tgt_idx, src_idx in enumerate(token_map):
+                if tgt_idx >= tgt_len:
+                    break
+                if src_idx is None or src_idx < 0:
+                    continue
+                if src_idx >= cached.shape[-1]:
+                    continue
+                src_col = cached[0, :, src_idx]  # [Lq]
+                attn_weights[b, :, :, tgt_idx] = src_col.unsqueeze(0).expand(
+                    attn_weights.shape[1], -1
+                )
+
+        return attn_weights
+
+    def _compute_attention_weights(
+        self,
+        q: torch.Tensor,
+        kv_compact: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        kv_proj: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, List[int]]:
+        # Compute attention weights with padding for variable-length KVs.
+        B, Lq = q.shape[:2]
+        num_heads = self.base.num_heads
+        head_dim = self.base.head_dim
+
+        if kv_proj is None:
+            kv = F.linear(
+                kv_compact,
+                weight=self.base.mat_kv.weight,
+                bias=torch.cat([self.base.zero_k_bias, self.base.v_bias]),
+            )
+            kv = kv.view(-1, 2, num_heads, head_dim)
+        else:
+            kv = kv_proj
+        k_compact = kv[:, 0]
+
+        if self.base.for_attn_pool:
+            q_proj = self.base.mat_q.repeat(B, 1, 1).to(dtype=kv_compact.dtype)
+            q_proj = q_proj.view(B, 1, num_heads, head_dim)
+        else:
+            q_proj = self.base.mat_q(q).view(B, Lq, num_heads, head_dim)
+
+        q_proj = q_proj.permute(0, 2, 1, 3)
+        seq_lens = (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
+        max_len = max(seq_lens) if seq_lens else 0
+
+        k_padded = torch.zeros(
+            B,
+            max_len,
+            num_heads,
+            head_dim,
+            device=q.device,
+            dtype=q_proj.dtype,
+        )
+        for b, length in enumerate(seq_lens):
+            if length == 0:
+                continue
+            start = int(cu_seqlens_k[b].item())
+            end = int(cu_seqlens_k[b + 1].item())
+            k_padded[b, :length] = k_compact[start:end]
+
+        k_padded = k_padded.permute(0, 2, 1, 3)
+        attn_scores = torch.matmul(
+            q_proj.float(), k_padded.float().transpose(-2, -1)
+        ) * float(self.base.scale)
+
+        padding_mask = torch.zeros(
+            B,
+            1,
+            1,
+            max_len,
+            device=attn_scores.device,
+            dtype=attn_scores.dtype,
+        )
+        for b, length in enumerate(seq_lens):
+            if length < max_len:
+                padding_mask[b, :, :, length:] = float("-inf")
+        attn_scores = attn_scores + padding_mask
+        attn_weights = F.softmax(attn_scores, dim=-1)
+        return attn_weights, seq_lens
+
+    def forward(self, q: torch.Tensor, ca_kv: Tuple) -> torch.Tensor:
+        # Run cross-attention with optional capture/refinement of weights.
+        if not self._should_use_manual_attention():
+            return self.base(q, ca_kv)
+
+        if isinstance(ca_kv, tuple) and len(ca_kv) == 4:
+            kv_compact, cu_seqlens_k, max_seqlen_k, kv_proj = ca_kv
+        else:
+            kv_compact, cu_seqlens_k, max_seqlen_k = ca_kv
+            kv_proj = None
+
+        attn_weights, seq_lens = self._compute_attention_weights(
+            q, kv_compact, cu_seqlens_k, kv_proj
+        )
+
+        if self.state.capture:
+            attn_mean = attn_weights.mean(dim=1)
+            self._accumulate_attention(attn_mean)
+
+        attn_weights = self._apply_attention_refinement(attn_weights, seq_lens)
+
+        if kv_proj is None:
+            kv_proj = F.linear(
+                kv_compact,
+                weight=self.base.mat_kv.weight,
+                bias=torch.cat([self.base.zero_k_bias, self.base.v_bias]),
+            ).view(-1, 2, self.base.num_heads, self.base.head_dim)
+
+        v_compact = kv_proj[:, 1]
+        B, H, Lq, _ = attn_weights.shape
+        outputs = []
+        for b in range(B):
+            start = int(cu_seqlens_k[b].item())
+            end = int(cu_seqlens_k[b + 1].item())
+            length = end - start
+            if length == 0:
+                outputs.append(
+                    torch.zeros(
+                        Lq,
+                        H * self.base.head_dim,
+                        device=v_compact.device,
+                        dtype=v_compact.dtype,
+                    )
+                )
+                continue
+            v_b = v_compact[start:end]  # [Lk, H, D]
+            attn_b = attn_weights[b, :, :, :length].to(dtype=v_b.dtype)
+            out_b = torch.einsum("hql,lhd->qhd", attn_b, v_b)
+            outputs.append(out_b.reshape(Lq, -1))
+
+        output = torch.stack(outputs, dim=0)
+        return self.base.proj_drop(self.base.proj(output))
 
 class AREdit:
     """
@@ -97,6 +326,7 @@ class AREdit:
             device: Device for computation
             dtype: Data type for computation
         """
+        # Store model handles and basic runtime settings.
         self.model = model
         self.vae = vae
         self.text_encoder = text_encoder
@@ -119,6 +349,7 @@ class AREdit:
         Returns:
             Tuple of (kv_compact, lens, cu_seqlens, max_seqlen)
         """
+        # Tokenize prompts and build compact text features.
         if isinstance(prompts, str):
             prompts = [prompts]
 
@@ -224,6 +455,119 @@ class AREdit:
 
         return src_edit_indices, tgt_edit_indices, src_tokens, tgt_tokens
 
+    def _build_token_alignment(
+        self, source_prompt: str, target_prompt: str
+    ) -> List[int]:
+        """Build target-to-source token alignment for attention refinement."""
+        # Map aligned target tokens to source token indices using difflib.
+        import difflib
+
+        src_tokens = self._tokenize_prompt(source_prompt)
+        tgt_tokens = self._tokenize_prompt(target_prompt)
+        src_norm = [self._normalize_token(t) for t in src_tokens]
+        tgt_norm = [self._normalize_token(t) for t in tgt_tokens]
+
+        matcher = difflib.SequenceMatcher(a=src_norm, b=tgt_norm)
+        tgt_to_src = [-1 for _ in tgt_tokens]
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag != "equal":
+                continue
+            for offset, j in enumerate(range(j1, j2)):
+                src_idx = i1 + offset
+                if src_idx >= len(src_tokens):
+                    continue
+                if self._is_special_token(src_tokens[src_idx]):
+                    continue
+                if self._is_special_token(tgt_tokens[j]):
+                    continue
+                tgt_to_src[j] = src_idx
+
+        return tgt_to_src
+
+    def _ensure_attention_refinement_wrapped(self) -> None:
+        """Ensure cross-attention modules are wrapped for refinement."""
+        # Install refined attention wrappers once and keep a shared state.
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            self._attn_refine_state = _AttentionRefineState()
+
+        from infinity.models.basic import CrossAttnBlock
+
+        for block in self.model.unregistered_blocks:
+            if not isinstance(block, CrossAttnBlock):
+                continue
+            if isinstance(block.ca, _RefinedCrossAttention):
+                continue
+            block.ca = _RefinedCrossAttention(block.ca, self._attn_refine_state)
+
+    def _prepare_attention_refinement_cache(
+        self, scale_schedule: List[Tuple[int, int, int]]
+    ) -> None:
+        """Initialize attention capture buffers for the source pass."""
+        # Reset the state to collect per-layer attention maps.
+        self._ensure_attention_refinement_wrapped()
+        self._attn_refine_state.capture = True
+        self._attn_refine_state.enabled = False
+        self._attn_refine_state.scale_schedule = scale_schedule
+        self._attn_refine_state.apply_scales = None
+        self._attn_refine_state.token_map = None
+        self._attn_refine_state.apply_batch_indices = None
+        self._attn_refine_state.attn_sum = [None for _ in scale_schedule]
+        self._attn_refine_state.attn_count = [0 for _ in scale_schedule]
+
+    def _finalize_attention_refinement_cache(
+        self,
+    ) -> List[Optional[torch.Tensor]]:
+        """Finalize cached attention maps after the source pass."""
+        # Average accumulated attention maps across layers.
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return []
+        state = self._attn_refine_state
+        cached: List[Optional[torch.Tensor]] = []
+        if state.attn_sum is None or state.attn_count is None:
+            return cached
+        for attn_sum, count in zip(state.attn_sum, state.attn_count):
+            if attn_sum is None or count == 0:
+                cached.append(None)
+            else:
+                cached.append(attn_sum / float(count))
+        state.cached_attn = cached
+        state.capture = False
+        return cached
+
+    def _configure_attention_refinement_for_edit(
+        self,
+        cache: EditCache,
+        source_prompt: str,
+        target_prompt: str,
+        scale_schedule: List[Tuple[int, int, int]],
+        max_resolution: int,
+        apply_batch_indices: List[int],
+    ) -> None:
+        """Configure attention refinement for the target editing pass."""
+        # Populate alignment and cached maps for refinement.
+        self._ensure_attention_refinement_wrapped()
+        state = self._attn_refine_state
+        state.enabled = True
+        state.capture = False
+        state.token_map = self._build_token_alignment(source_prompt, target_prompt)
+        state.cached_attn = [entry.src_attn_map for entry in cache.entries]
+        state.apply_batch_indices = apply_batch_indices
+        state.apply_scales = [
+            max(pn[1], pn[2]) <= max_resolution for pn in scale_schedule
+        ]
+        state.max_resolution = max_resolution
+
+    def _disable_attention_refinement(self) -> None:
+        """Disable attention refinement for subsequent calls."""
+        # Reset refinement state to avoid affecting other runs.
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return
+        state = self._attn_refine_state
+        state.enabled = False
+        state.capture = False
+        state.token_map = None
+        state.apply_batch_indices = None
+        state.apply_scales = None
     def _prepare_text_conditioning(
         self,
         text_cond: Tuple,
@@ -237,6 +581,7 @@ class AREdit:
         Returns:
             Tuple of (cond_BD, ca_kv) for the model
         """
+        # Project text features into conditioning tensors for the transformer.
         kv_compact, lens, cu_seqlens, max_seqlen = text_cond
 
         # Normalize and project
@@ -328,6 +673,10 @@ class AREdit:
         Returns:
             Output hidden states [B, L, C]
         """
+        # Update attention refinement state with the current scale index.
+        if hasattr(self, "_attn_refine_state") and self._attn_refine_state is not None:
+            self._attn_refine_state.scale_idx = scale_idx
+
         # Get attention function if using flex attention
         attn_fn = None
         if self.model.use_flex_attn:
@@ -405,10 +754,12 @@ class AREdit:
         Returns:
             Logits [B, L, V] or [B, L, D, 2] for bit labels
         """
+        # Delegate logits computation to the model head.
         return self.model.get_logits(hidden, cond_BD)
 
     def _enable_kv_caching(self, enable: bool = True):
         """Enable or disable KV caching in attention blocks."""
+        # Toggle KV caching for inference speedups.
         for b in self.model.unregistered_blocks:
             from infinity.models.basic import CrossAttnBlock
 
@@ -505,6 +856,20 @@ class AREdit:
                 # Get GT indices for this scale
                 gt_idx = gt_bit_indices[si]  # [B, H, W, D] or similar
 
+                src_attn_map = None
+                if (
+                    hasattr(self, "_attn_refine_state")
+                    and self._attn_refine_state is not None
+                    and self._attn_refine_state.capture
+                    and self._attn_refine_state.attn_sum is not None
+                    and self._attn_refine_state.attn_count is not None
+                    and si < len(self._attn_refine_state.attn_sum)
+                ):
+                    attn_sum = self._attn_refine_state.attn_sum[si]
+                    attn_count = self._attn_refine_state.attn_count[si]
+                    if attn_sum is not None and attn_count > 0:
+                        src_attn_map = (attn_sum / float(attn_count)).detach().clone()
+
                 src_cross_attn_maps = None
                 if cross_attn_extractor is not None:
                     src_cross_attn_maps = cross_attn_extractor.get_attention_maps(
@@ -518,6 +883,7 @@ class AREdit:
                         gt_indices=gt_idx,
                         src_probs=probs.clone(),
                         src_logits=logits.clone(),
+                        src_attn_map=src_attn_map,
                         src_cross_attn_maps=src_cross_attn_maps,
                         scale_h=pn[1],
                         scale_w=pn[2],
@@ -568,6 +934,8 @@ class AREdit:
             self._enable_kv_caching(False)
             if cross_attn_extractor is not None:
                 cross_attn_extractor.clear()
+            if enable_attention_refinement:
+                self._disable_attention_refinement()
 
         return EditCache(
             entries=cache_entries,
@@ -598,6 +966,7 @@ class AREdit:
             - final_image: Reconstructed image tensor [1, 3, H, W] in [0, 1]
             - scale_images: List of images at each scale [1, 3, H_s, W_s] in [0, 1]
         """
+        # Decode cached indices to reconstruct the source image.
         B = 1
         scale_schedule = cache.scale_schedule
 
@@ -835,6 +1204,8 @@ class AREdit:
         negative_prompt: str = "",
         seed: Optional[int] = None,
         scale_schedule: Optional[List[Tuple[int, int, int]]] = None,
+        enable_attention_refinement: bool = True,
+        attention_refine_max_resolution: int = 16,
         capture_cross_attn: bool = False,
         cross_attn_layers: Optional[List[int]] = None,
         return_intermediates: bool = False,
@@ -865,6 +1236,8 @@ class AREdit:
             negative_prompt: Negative prompt for CFG (empty string for unconditional)
             seed: Random seed for reproducibility
             scale_schedule: Optional custom scale schedule
+            enable_attention_refinement: Whether to apply paper's attention refinement
+            attention_refine_max_resolution: Max latent resolution for refinement (default 16)
             return_intermediates: Whether to return intermediate results
 
         Returns:
@@ -911,6 +1284,10 @@ class AREdit:
             target_tokens,
         ) = self._compute_edit_indices(source_prompt, target_prompt)
 
+        if enable_attention_refinement:
+            # Capture source attention maps for refinement.
+            self._prepare_attention_refinement_cache(scale_schedule)
+
         # Cache source image
         cache = self.cache_source_image(
             image,
@@ -925,6 +1302,21 @@ class AREdit:
         cache.source_tokens = source_tokens
         cache.target_tokens = target_tokens
         self.cache = cache
+
+        if enable_attention_refinement:
+            # Finalize cached attention maps and enable refinement for editing.
+            self._finalize_attention_refinement_cache()
+            self._configure_attention_refinement_for_edit(
+                cache,
+                source_prompt,
+                target_prompt,
+                scale_schedule,
+                attention_refine_max_resolution,
+                apply_batch_indices=[0],
+            )
+        else:
+            # Ensure refinement is disabled when not requested.
+            self._disable_attention_refinement()
 
         # Encode target and negative prompts
         tgt_text_cond = self.encode_text(target_prompt)
@@ -1031,18 +1423,22 @@ class AREdit:
 
                     # CFG: logits = neg + cfg * (tgt - neg)
                     logits_gen = neg_logits + cfg * (tgt_logits - neg_logits)
+                    mask_logits = tgt_logits
                 else:
                     logits_gen = logits
+                    mask_logits = logits
 
                 # Handle bit labels
                 if self.model.use_bit_label:
                     logits_gen = logits_gen.reshape(B, -1, 2)
+                    mask_logits = mask_logits.reshape(B, -1, 2)
 
                 # Apply temperature
                 logits_gen = logits_gen / tau
+                mask_logits = mask_logits / tau
 
                 # Compute target probabilities for mask
-                tgt_probs = F.softmax(logits_gen, dim=-1)
+                tgt_probs = F.softmax(mask_logits, dim=-1)
 
                 # Compute adaptive mask following AREdit paper Eq. 4
                 src_probs = cache_entry.src_probs
