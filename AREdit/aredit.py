@@ -11,8 +11,8 @@ Key Components:
 3. Token Re-assembling: Combine cached and newly generated tokens
 """
 
-from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 import torch
@@ -24,19 +24,29 @@ from .utils import compute_tv_distance, sample_from_logits
 @dataclass
 class CacheEntry:
     """Cache entry for a single scale."""
+    # Store per-scale cached tensors and optional attention maps for visualization.
 
     scale_idx: int
     gt_indices: torch.Tensor  # Ground truth token indices from original image
     src_probs: torch.Tensor  # Probability distribution with source prompt
     src_logits: torch.Tensor  # Logits with source prompt
+    src_cross_attn_maps: Optional[Dict[int, torch.Tensor]] = None
+    tgt_cross_attn_maps: Optional[Dict[int, torch.Tensor]] = None
+    scale_h: int = 0
+    scale_w: int = 0
 
 
 @dataclass
 class EditCache:
     """Complete cache for source image."""
+    # Track cached entries and prompt alignment metadata for visualization.
 
     entries: List[CacheEntry]
     scale_schedule: List[Tuple[int, int, int]]
+    src_edit_indices: List[int] = field(default_factory=list)
+    tgt_edit_indices: List[int] = field(default_factory=list)
+    source_tokens: List[str] = field(default_factory=list)
+    target_tokens: List[str] = field(default_factory=list)
 
     def __len__(self):
         return len(self.entries)
@@ -65,6 +75,7 @@ class AREdit:
         ...     target_prompt="a photo of a cat",
         ... )
     """
+    # Provide the main AREdit editing pipeline and helpers.
 
     def __init__(
         self,
@@ -139,6 +150,80 @@ class AREdit:
 
         return (kv_compact, lens, cu_seqlens, max_seqlen)
 
+    @staticmethod
+    def _normalize_token(token: str) -> str:
+        """Normalize a token for diff-based alignment."""
+        # Strip sentence-piece markers and lowercase for stable comparison.
+        token = token.lstrip("▁").lstrip("Ġ")
+        return token.lower()
+
+    @staticmethod
+    def _is_special_token(token: str) -> bool:
+        """Check whether a token should be excluded from edit indices."""
+        # Filter out special tokens like <pad>, </s>, and extra-id tokens.
+        norm = AREdit._normalize_token(token)
+        return norm in {"</s>", "<s>", "<pad>"} or norm.startswith("<")
+
+    def _tokenize_prompt(self, prompt: str) -> List[str]:
+        """Tokenize a prompt into model tokens (excluding padding)."""
+        # Use the text tokenizer to obtain the non-padded token list.
+        encoding = self.text_tokenizer(
+            prompt,
+            return_tensors="pt",
+            padding=False,
+            truncation=True,
+            max_length=512,
+        )
+        token_ids = encoding.input_ids[0]
+        if hasattr(encoding, "attention_mask"):
+            length = int(encoding.attention_mask[0].sum().item())
+            token_ids = token_ids[:length]
+        return self.text_tokenizer.convert_ids_to_tokens(token_ids)
+
+    def _compute_edit_indices(
+        self, source_prompt: str, target_prompt: str
+    ) -> Tuple[List[int], List[int], List[str], List[str]]:
+        """Compute diff-based edit indices for source and target prompts."""
+        # Align token sequences with a diff to identify edited positions.
+        import difflib
+
+        src_tokens = self._tokenize_prompt(source_prompt)
+        tgt_tokens = self._tokenize_prompt(target_prompt)
+
+        src_norm = [self._normalize_token(t) for t in src_tokens]
+        tgt_norm = [self._normalize_token(t) for t in tgt_tokens]
+
+        matcher = difflib.SequenceMatcher(a=src_norm, b=tgt_norm)
+        src_edit: Set[int] = set()
+        tgt_edit: Set[int] = set()
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            src_edit.update(range(i1, i2))
+            tgt_edit.update(range(j1, j2))
+
+        src_edit_indices = [
+            i for i in sorted(src_edit) if not self._is_special_token(src_tokens[i])
+        ]
+        tgt_edit_indices = [
+            i for i in sorted(tgt_edit) if not self._is_special_token(tgt_tokens[i])
+        ]
+
+        if not src_edit_indices:
+            src_edit_indices = [
+                i
+                for i, token in enumerate(src_tokens)
+                if not self._is_special_token(token)
+            ]
+        if not tgt_edit_indices:
+            tgt_edit_indices = [
+                i
+                for i, token in enumerate(tgt_tokens)
+                if not self._is_special_token(token)
+            ]
+
+        return src_edit_indices, tgt_edit_indices, src_tokens, tgt_tokens
+
     def _prepare_text_conditioning(
         self,
         text_cond: Tuple,
@@ -202,6 +287,23 @@ class AREdit:
             h,
             scale_schedule=vae_scale_schedule,
         )
+
+        if self.model.apply_spatial_patchify:
+            # Re-arrange indices to match transformer's patchified layout
+            new_indices = []
+            for idx in all_bit_indices:
+                # idx: [B, 2H, 2W, D]
+                # Check if dimensions match expected spatial patchify
+                if idx.shape[1] % 2 != 0 or idx.shape[2] % 2 != 0:
+                    # Skip if not divisible (e.g. 1x1 scale)
+                    new_indices.append(idx)
+                    continue
+                    
+                idx = idx.permute(0, 3, 1, 2)  # [B, D, 2H, 2W]
+                idx = F.pixel_unshuffle(idx, 2)  # [B, 4D, H, W]
+                idx = idx.permute(0, 2, 3, 1)  # [B, H, W, 4D]
+                new_indices.append(idx)
+            return new_indices
 
         return all_bit_indices  # Returns bit indices for each scale
 
@@ -320,6 +422,8 @@ class AREdit:
         source_prompt: str,
         scale_schedule: List[Tuple[int, int, int]],
         tau: float = 1.0,
+        capture_cross_attn: bool = False,
+        cross_attn_layers: Optional[List[int]] = None,
     ) -> EditCache:
         """
         Cache probability distributions and token indices from source image.
@@ -337,6 +441,7 @@ class AREdit:
         Returns:
             EditCache containing cached probabilities and indices
         """
+        # Run the source forward pass and optionally capture cross-attention maps.
         B = 1  # Only support batch size 1 for now
 
         # Encode source text
@@ -363,6 +468,15 @@ class AREdit:
         )
         last_stage = sos.to(self.dtype)  # Cast to model dtype
 
+        cross_attn_extractor = None
+        if capture_cross_attn:
+            from AVSI_robust.hooks import CrossAttentionExtractor
+
+            cross_attn_extractor = CrossAttentionExtractor(
+                self.model, target_layers=cross_attn_layers
+            )
+            cross_attn_extractor.register_hooks()
+
         # Enable KV caching
         self._enable_kv_caching(True)
 
@@ -370,6 +484,9 @@ class AREdit:
 
         try:
             for si, pn in enumerate(scale_schedule):
+                if cross_attn_extractor is not None:
+                    cross_attn_extractor.set_scale_idx(si)
+
                 # Forward through blocks
                 hidden = self._forward_blocks(
                     last_stage, src_cond_BD_gss, src_ca_kv, scale_schedule, si
@@ -388,6 +505,12 @@ class AREdit:
                 # Get GT indices for this scale
                 gt_idx = gt_bit_indices[si]  # [B, H, W, D] or similar
 
+                src_cross_attn_maps = None
+                if cross_attn_extractor is not None:
+                    src_cross_attn_maps = cross_attn_extractor.get_attention_maps(
+                        scale_idx=si, aggregate_layers=False
+                    ).get(si, {})
+
                 # Cache entry
                 cache_entries.append(
                     CacheEntry(
@@ -395,6 +518,9 @@ class AREdit:
                         gt_indices=gt_idx,
                         src_probs=probs.clone(),
                         src_logits=logits.clone(),
+                        src_cross_attn_maps=src_cross_attn_maps,
+                        scale_h=pn[1],
+                        scale_w=pn[2],
                     )
                 )
 
@@ -440,6 +566,8 @@ class AREdit:
         finally:
             # Disable KV caching
             self._enable_kv_caching(False)
+            if cross_attn_extractor is not None:
+                cross_attn_extractor.clear()
 
         return EditCache(
             entries=cache_entries,
@@ -613,40 +741,56 @@ class AREdit:
         self,
         src_probs: torch.Tensor,
         tgt_probs: torch.Tensor,
-        threshold: float = 0.5,
-        mode: str = "tv",
+        gt_indices: torch.Tensor,
+        threshold: float = 0.2,
+        mode: str = "prob_diff",
     ) -> torch.Tensor:
         """
-        Compute adaptive mask based on probability divergence.
+        Compute adaptive mask based on probability difference at the original token.
 
-        Regions where source and target distributions differ significantly
-        are marked for editing (mask=1), while similar regions are preserved (mask=0).
+        Following the AREdit paper (Eq. 4):
+            Mk = (Pk[..., Rk] - Ptgt_k[..., Rk]) > τ
+
+        This masks positions where the target prompt assigns significantly lower
+        probability to the original token than the source prompt does.
 
         Args:
-            src_probs: Source probability distribution [B, L, V]
-            tgt_probs: Target probability distribution [B, L, V]
-            threshold: Divergence threshold (higher = smaller edit region)
-            mode: Distance metric ("tv" for total variation, "kl" for KL divergence)
+            src_probs: Source probability distribution [B, L*D, 2] for bit labels
+            tgt_probs: Target probability distribution [B, L*D, 2] for bit labels
+            gt_indices: Ground truth bit indices from original image [B, L, D]
+            threshold: Probability difference threshold (default 0.2 per paper)
+            mode: "prob_diff" (paper's method) or "tv" (total variation fallback)
 
         Returns:
-            Binary mask [B, L] where 1 = edit, 0 = preserve
+            Binary mask [B, L*D] where 1 = edit, 0 = preserve
         """
-        if mode == "tv":
-            # Total Variation distance
-            divergence = compute_tv_distance(src_probs, tgt_probs, dim=-1)
-        elif mode == "kl":
-            # Symmetric KL divergence
-            from .utils import compute_kl_divergence
+        B = src_probs.shape[0]
 
-            kl_pq = compute_kl_divergence(src_probs, tgt_probs, dim=-1)
-            kl_qp = compute_kl_divergence(tgt_probs, src_probs, dim=-1)
-            divergence = 0.5 * (kl_pq + kl_qp)
+        if mode == "prob_diff":
+            # Paper's method (Eq. 4): Mk = (Pk[..., Rk] - Ptgt_k[..., Rk]) > τ
+            # Gather probability of original token from both distributions
+
+            # Flatten gt_indices to [B, L*D] to match probs shape
+            gt_flat = gt_indices.reshape(B, -1)  # [B, L*D]
+
+            # For bit labels, probs are [B, L*D, 2] and indices are 0 or 1
+            # Gather the probability of the original bit value
+            gt_flat_expanded = gt_flat.unsqueeze(-1).long()  # [B, L*D, 1]
+            src_prob_at_gt = torch.gather(src_probs, dim=-1, index=gt_flat_expanded).squeeze(-1)  # [B, L*D]
+            tgt_prob_at_gt = torch.gather(tgt_probs, dim=-1, index=gt_flat_expanded).squeeze(-1)  # [B, L*D]
+
+            # Compute probability difference: if src assigns higher prob to original
+            # token than target does, we should edit this position
+            prob_diff = src_prob_at_gt - tgt_prob_at_gt  # [B, L*D]
+
+            # Threshold to get binary mask
+            mask = (prob_diff > threshold).float()
+        elif mode == "tv":
+            # Fallback: Total Variation distance between full distributions
+            divergence = compute_tv_distance(src_probs, tgt_probs, dim=-1)
+            mask = (divergence > threshold).float()
         else:
             raise ValueError(f"Unknown mode: {mode}")
-
-        # Threshold to get binary mask
-        # Normalize divergence to [0, 1] range for TV distance (max is 1.0)
-        mask = (divergence > threshold).float()
 
         return mask
 
@@ -684,13 +828,15 @@ class AREdit:
         tau: float = 1.0,
         top_k: int = 900,
         top_p: float = 0.97,
-        gamma: int = 4,
-        threshold: float = 0.5,
-        mask_mode: str = "tv",
+        gamma: int = 3,
+        threshold: float = 0.2,
+        mask_mode: str = "prob_diff",
         reassemble_mode: str = "bit",
         negative_prompt: str = "",
         seed: Optional[int] = None,
         scale_schedule: Optional[List[Tuple[int, int, int]]] = None,
+        capture_cross_attn: bool = False,
+        cross_attn_layers: Optional[List[int]] = None,
         return_intermediates: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, dict]]:
         """
@@ -711,9 +857,9 @@ class AREdit:
             tau: Sampling temperature
             top_k: Top-k sampling parameter
             top_p: Nucleus sampling parameter
-            gamma: Number of initial scales to preserve (forces mask=0)
-            threshold: Mask threshold (higher = smaller edit region)
-            mask_mode: Distance metric for mask ("tv" or "kl")
+            gamma: Number of initial scales to preserve (forces mask=0, default 3 per paper)
+            threshold: Probability difference threshold (default 0.2 per paper τ)
+            mask_mode: Mask computation mode ("prob_diff" per paper, or "tv" for fallback)
             reassemble_mode: Reassembling granularity ("bit" for bit-level per AREdit paper,
                 "token" for token-level with averaging over bits)
             negative_prompt: Negative prompt for CFG (empty string for unconditional)
@@ -725,6 +871,7 @@ class AREdit:
             Edited image tensor [1, 3, H, W] in [0, 1]
             If return_intermediates=True, also returns dict with masks and indices
         """
+        # Run the multi-scale edit pass with optional attention capture for viz.
         B = 1  # Only support batch size 1
 
         # Store original input size for output resizing
@@ -757,8 +904,27 @@ class AREdit:
         else:
             vae_scale_schedule = scale_schedule
 
+        (
+            src_edit_indices,
+            tgt_edit_indices,
+            source_tokens,
+            target_tokens,
+        ) = self._compute_edit_indices(source_prompt, target_prompt)
+
         # Cache source image
-        cache = self.cache_source_image(image, source_prompt, scale_schedule, tau)
+        cache = self.cache_source_image(
+            image,
+            source_prompt,
+            scale_schedule,
+            tau,
+            capture_cross_attn=capture_cross_attn,
+            cross_attn_layers=cross_attn_layers,
+        )
+        cache.src_edit_indices = src_edit_indices
+        cache.tgt_edit_indices = tgt_edit_indices
+        cache.source_tokens = source_tokens
+        cache.target_tokens = target_tokens
+        self.cache = cache
 
         # Encode target and negative prompts
         tgt_text_cond = self.encode_text(target_prompt)
@@ -815,6 +981,15 @@ class AREdit:
             "final_indices": [],
         }
 
+        cross_attn_extractor = None
+        if capture_cross_attn:
+            from AVSI_robust.hooks import CrossAttentionExtractor
+
+            cross_attn_extractor = CrossAttentionExtractor(
+                self.model, target_layers=cross_attn_layers
+            )
+            cross_attn_extractor.register_hooks()
+
         # Enable KV caching
         self._enable_kv_caching(True)
 
@@ -825,12 +1000,28 @@ class AREdit:
                 # Get cached entry
                 cache_entry = cache[si]
 
+                if cross_attn_extractor is not None:
+                    cross_attn_extractor.set_scale_idx(si)
+
                 # Forward through blocks with batched conditioning
                 # Both positive and negative are processed together, sharing the KV cache
                 hidden = self._forward_blocks(
                     last_stage, batched_cond_BD_gss, batched_ca_kv, scale_schedule, si
                 )
                 logits = self._get_logits(hidden, batched_cond_BD)
+
+                if cross_attn_extractor is not None:
+                    cross_attn_maps = cross_attn_extractor.get_attention_maps(
+                        scale_idx=si, aggregate_layers=False
+                    ).get(si, {})
+                    if cross_attn_maps:
+                        cache_entry.tgt_cross_attn_maps = {
+                            layer_idx: attn.detach().clone()
+                            for layer_idx, attn in cross_attn_maps.items()
+                            if attn is not None
+                        }
+                    else:
+                        cache_entry.tgt_cross_attn_maps = {}
 
                 # Apply CFG at the logits level (not with separate forward passes)
                 if use_cfg:
@@ -853,12 +1044,13 @@ class AREdit:
                 # Compute target probabilities for mask
                 tgt_probs = F.softmax(logits_gen, dim=-1)
 
-                # Compute adaptive mask
+                # Compute adaptive mask following AREdit paper Eq. 4
                 src_probs = cache_entry.src_probs
 
-                # Compute divergence-based mask
+                # Compute mask: (P_src[Rk] - P_tgt[Rk]) > τ
                 mask = self.compute_adaptive_mask(
-                    src_probs, tgt_probs, threshold=threshold, mode=mask_mode
+                    src_probs, tgt_probs, cache_entry.gt_indices,
+                    threshold=threshold, mode=mask_mode
                 )
 
                 # Force preserve for first gamma scales
@@ -957,7 +1149,7 @@ class AREdit:
                     # Repeat for both positive and negative branches when using CFG
                     last_stage = last_stage.repeat(bs // B, 1, 1)
                 else:
-                    # Last scale - add final codes
+                    # Last scale - add final codes (must also interpolate to final size)
                     idx_reshaped = final_indices.reshape(B, pn[1], pn[2], -1)
                     if self.model.apply_spatial_patchify:
                         idx_reshaped = idx_reshaped.permute(0, 3, 1, 2)
@@ -968,11 +1160,18 @@ class AREdit:
                     codes = self.vae.quantizer.lfq.indices_to_codes(
                         idx_reshaped, label_type="bit_label"
                     )
-                    summed_codes = summed_codes + codes
+                    # Interpolate to final size before accumulation (consistent with other scales)
+                    summed_codes = summed_codes + F.interpolate(
+                        codes,
+                        size=vae_scale_schedule[-1],
+                        mode=self.vae.quantizer.z_interplote_up,
+                    )
 
         finally:
             # Disable KV caching
             self._enable_kv_caching(False)
+            if cross_attn_extractor is not None:
+                cross_attn_extractor.clear()
 
         # Decode final image
         img = self.vae.decode(summed_codes.squeeze(-3))
