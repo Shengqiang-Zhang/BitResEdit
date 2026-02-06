@@ -455,7 +455,7 @@ class MetricsCalculator:
                 img_gt, img_pred
             )
         )
-        return structure_distance.data.cpu().numpy()
+        return structure_distance.data.cpu().item()
 
 
 def mask_decode(encoded_mask: list, image_shape: tuple = (512, 512)) -> np.ndarray:

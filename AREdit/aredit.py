@@ -1474,7 +1474,9 @@ class AREdit:
                         gt_mask_input.unsqueeze(0).unsqueeze(0).float(),
                         size=(pn[1], pn[2]),
                         mode="nearest",
-                    ).squeeze()  # [h, w]
+                    )[
+                        0, 0
+                    ]  # Remove batch and channel dims: [1, 1, h, w] -> [h, w]
                     # Expand to [L*D] to match bit-level mask shape
                     L = pn[1] * pn[2]
                     D = cache_entry.gt_indices.shape[-1]  # Number of bits per token
