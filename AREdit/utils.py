@@ -368,3 +368,233 @@ def display_scale_comparison_from_editor(
         save_path=save_path,
         figsize_per_image=figsize_per_image,
     )
+
+
+def visualize_pre_reassemble_image(
+    editor,
+    intermediates: dict,
+    target_scale_idx: int,
+    save_path: Optional[str] = None,
+) -> torch.Tensor:
+    """
+    Visualize the image generated BEFORE token reassembling at a specific scale.
+
+    This function decodes an image using:
+    - Reassembled tokens (final_indices) for all scales BEFORE target_scale_idx
+    - Generated tokens (generated_indices, BEFORE reassembling) at target_scale_idx
+
+    This allows seeing what the model wants to generate given the target prompt,
+    before token reassembling is applied.
+
+    Args:
+        editor: AREdit editor instance with a populated cache (after calling edit_image).
+        intermediates: Dictionary returned by edit_image when return_intermediates=True.
+            Must contain 'final_indices' and 'generated_indices' keys.
+        target_scale_idx: The scale index at which to visualize the pre-reassemble image.
+            For scales [0, target_scale_idx), reassembled tokens are used.
+            For scale target_scale_idx, generated (pre-reassemble) tokens are used.
+        save_path: If provided, save the image to this path.
+
+    Returns:
+        Image tensor [1, 3, H, W] in [0, 1] showing what the model generates
+        before token reassembling at target_scale_idx.
+
+    Example:
+        edited_image, intermediates = editor.edit_image(
+            image=source_image,
+            source_prompt="a photo of a cat",
+            target_prompt="a photo of a dog",
+            return_intermediates=True,
+        )
+        # Visualize scale 5 before token reassembling
+        pre_reassemble_img = visualize_pre_reassemble_image(
+            editor, intermediates, target_scale_idx=5, save_path="debug/pre_reassemble_scale5.png"
+        )
+    """
+    from pathlib import Path
+
+    if editor.cache is None:
+        raise ValueError("Editor cache is empty. Call edit_image first.")
+
+    if "final_indices" not in intermediates or "generated_indices" not in intermediates:
+        raise ValueError(
+            "intermediates must contain 'final_indices' and 'generated_indices'. "
+            "Make sure to call edit_image with return_intermediates=True."
+        )
+
+    scale_schedule = editor.cache.scale_schedule
+    final_indices_list = intermediates["final_indices"]
+    generated_indices_list = intermediates["generated_indices"]
+
+    if target_scale_idx < 0 or target_scale_idx >= len(scale_schedule):
+        raise ValueError(
+            f"target_scale_idx {target_scale_idx} out of range [0,"
+            f" {len(scale_schedule)})"
+        )
+
+    # Get VAE scale schedule
+    if editor.model.apply_spatial_patchify:
+        vae_scale_schedule = [(pt, 2 * ph, 2 * pw) for pt, ph, pw in scale_schedule]
+    else:
+        vae_scale_schedule = scale_schedule
+
+    B = 1
+    summed_codes = 0
+
+    # Accumulate codes from all scales up to and including target_scale_idx
+    for si in range(target_scale_idx + 1):
+        pn = scale_schedule[si]
+
+        # Use reassembled tokens for scales before target, generated tokens at target
+        if si < target_scale_idx:
+            indices = final_indices_list[si]
+        else:
+            indices = generated_indices_list[si]
+
+        # Reshape indices for VAE: [B, L, D] -> [B, H, W, D]
+        idx_reshaped = indices.reshape(B, pn[1], pn[2], -1)
+        if editor.model.apply_spatial_patchify:
+            idx_reshaped = idx_reshaped.permute(0, 3, 1, 2)
+            idx_reshaped = F.pixel_shuffle(idx_reshaped, 2)
+            idx_reshaped = idx_reshaped.permute(0, 2, 3, 1)
+        idx_reshaped = idx_reshaped.unsqueeze(1)  # [B, 1, H, W, D]
+
+        # Convert bit indices to codes
+        codes = editor.vae.quantizer.lfq.indices_to_codes(
+            idx_reshaped, label_type="bit_label"
+        )
+
+        # Accumulate codes with multi-scale upsampling (matching Infinity's pattern)
+        if si == 0:
+            summed_codes = F.interpolate(
+                codes,
+                size=vae_scale_schedule[-1],
+                mode=editor.vae.quantizer.z_interplote_up,
+            )
+        else:
+            summed_codes = summed_codes + F.interpolate(
+                codes,
+                size=vae_scale_schedule[-1],
+                mode=editor.vae.quantizer.z_interplote_up,
+            )
+
+    # Decode image at target scale resolution
+    current_codes = F.interpolate(
+        summed_codes,
+        size=vae_scale_schedule[target_scale_idx],
+        mode=editor.vae.quantizer.z_interplote_up,
+    )
+    img = editor.vae.decode(current_codes.squeeze(-3))  # [B, 3, H, W]
+    img = (img + 1) / 2  # [-1, 1] -> [0, 1]
+    img = img.clamp(0, 1)
+
+    # Save if path provided
+    if save_path is not None:
+        output_path = Path(save_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        save_image(img, str(output_path))
+        print(f"Saved pre-reassemble image at scale {target_scale_idx} to: {save_path}")
+
+    return img
+
+
+def display_pre_reassemble_comparison(
+    editor,
+    intermediates: dict,
+    save_path: Optional[str] = None,
+    figsize_per_image: Tuple[int, int] = (4, 4),
+) -> None:
+    """
+    Display pre-reassemble vs reassembled images for all scales side by side.
+
+    For each scale, shows:
+    - Left: Image generated with pre-reassemble tokens (what model wants to generate)
+    - Right: Image after token reassembling (the actual edited output)
+
+    This helps understand what the model is trying to generate vs what finally
+    gets preserved from the original image.
+
+    Args:
+        editor: AREdit editor instance with a populated cache (after calling edit_image).
+        intermediates: Dictionary returned by edit_image when return_intermediates=True.
+            Must contain 'final_indices' and 'generated_indices' keys.
+        save_path: If provided, save the figure to this path instead of displaying.
+        figsize_per_image: Size (width, height) for each image in inches.
+
+    Example:
+        edited_image, intermediates = editor.edit_image(
+            image=source_image,
+            source_prompt="a photo of a cat",
+            target_prompt="a photo of a dog",
+            return_intermediates=True,
+        )
+        display_pre_reassemble_comparison(editor, intermediates, save_path="debug/comparison.png")
+    """
+    from pathlib import Path
+
+    import matplotlib.pyplot as plt
+
+    if editor.cache is None:
+        raise ValueError("Editor cache is empty. Call edit_image first.")
+
+    if "final_indices" not in intermediates or "generated_indices" not in intermediates:
+        raise ValueError(
+            "intermediates must contain 'final_indices' and 'generated_indices'. "
+            "Make sure to call edit_image with return_intermediates=True."
+        )
+
+    scale_schedule = editor.cache.scale_schedule
+    num_scales = len(scale_schedule)
+
+    # Generate pre-reassemble images for all scales
+    pre_reassemble_images = []
+    for si in range(num_scales):
+        img = visualize_pre_reassemble_image(
+            editor, intermediates, target_scale_idx=si, save_path=None
+        )
+        pre_reassemble_images.append(img)
+
+    # Get reassembled images
+    reassembled_images = editor.check_edited_images(intermediates, scale_schedule)
+
+    # Create figure with 2 columns (pre-reassemble, reassembled) and num_scales rows
+    fig_width = figsize_per_image[0] * 2
+    fig_height = figsize_per_image[1] * num_scales
+    fig, axes = plt.subplots(num_scales, 2, figsize=(fig_width, fig_height))
+
+    # Handle case of single scale
+    if num_scales == 1:
+        axes = axes.reshape(1, -1)
+
+    for scale_idx in range(num_scales):
+        pre_img = pre_reassemble_images[scale_idx]
+        reass_img = reassembled_images[scale_idx]
+
+        # Convert tensors to numpy
+        pre_np = _tensor_to_numpy(pre_img)
+        reass_np = _tensor_to_numpy(reass_img)
+
+        # Get scale label
+        t, h, w = scale_schedule[scale_idx]
+        scale_label = f"Scale {scale_idx} ({h * 16}x{w * 16})"
+
+        # Plot pre-reassemble
+        axes[scale_idx, 0].imshow(pre_np)
+        axes[scale_idx, 0].set_title(f"{scale_label} - Pre-Reassemble")
+        axes[scale_idx, 0].axis("off")
+
+        # Plot reassembled
+        axes[scale_idx, 1].imshow(reass_np)
+        axes[scale_idx, 1].set_title(f"{scale_label} - Reassembled")
+        axes[scale_idx, 1].axis("off")
+
+    plt.tight_layout()
+
+    if save_path is not None:
+        output_path = Path(save_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        plt.savefig(output_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        print(f"Saved pre-reassemble comparison to: {save_path}")
+    else:
+        plt.show()
