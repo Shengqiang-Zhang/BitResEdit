@@ -1224,6 +1224,7 @@ class AREdit:
         capture_cross_attn: bool = False,
         cross_attn_layers: Optional[List[int]] = None,
         return_intermediates: bool = False,
+        gt_mask: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, dict]]:
         """
         Main editing method.
@@ -1254,6 +1255,10 @@ class AREdit:
             enable_attention_refinement: Whether to apply paper's attention refinement
             attention_refine_max_resolution: Max latent resolution for refinement (default 16)
             return_intermediates: Whether to return intermediate results
+            gt_mask: Optional ground-truth mask tensor [H, W] or [1, H, W] where 1=edit, 0=preserve.
+                When provided, this mask is resized to each scale and used instead of computing
+                the adaptive probability-based mask. This allows using segmentation masks or
+                user-provided edit regions.
 
         Returns:
             Edited image tensor [1, 3, H, W] in [0, 1]
@@ -1455,21 +1460,46 @@ class AREdit:
                 # Compute target probabilities for mask
                 tgt_probs = F.softmax(mask_logits, dim=-1)
 
-                # Compute adaptive mask following AREdit paper Eq. 4
-                src_probs = cache_entry.src_probs
-
-                # Compute mask: (P_src[Rk] - P_tgt[Rk]) > τ
-                mask = self.compute_adaptive_mask(
-                    src_probs,
-                    tgt_probs,
-                    cache_entry.gt_indices,
-                    threshold=threshold,
-                    mode=mask_mode,
-                )
-
-                # Force preserve for first gamma scales
-                if si < gamma:
-                    mask = torch.zeros_like(mask)
+                # Compute mask: either from gt_mask or adaptive method
+                if gt_mask is not None:
+                    # Use provided ground-truth mask, resized to current scale
+                    # gt_mask is [H, W] or [1, H, W] with values in [0, 1]
+                    gt_mask_input = gt_mask.squeeze()  # [H, W]
+                    if gt_mask_input.dim() != 2:
+                        raise ValueError(
+                            f"gt_mask should be 2D [H, W], got shape {gt_mask.shape}"
+                        )
+                    # Resize to current scale (h, w)
+                    gt_mask_resized = F.interpolate(
+                        gt_mask_input.unsqueeze(0).unsqueeze(0).float(),
+                        size=(pn[1], pn[2]),
+                        mode="nearest",
+                    ).squeeze()  # [h, w]
+                    # Expand to [L*D] to match bit-level mask shape
+                    L = pn[1] * pn[2]
+                    D = cache_entry.gt_indices.shape[-1]  # Number of bits per token
+                    # Flatten spatial dims and repeat for each bit
+                    mask = (
+                        gt_mask_resized.flatten().unsqueeze(-1).expand(L, D).reshape(-1)
+                    )  # [L*D]
+                    mask = mask.unsqueeze(0)  # [1, L*D]
+                    # Force preserve for first gamma scales (same as adaptive)
+                    if si < gamma:
+                        mask = torch.zeros_like(mask)
+                else:
+                    # Compute adaptive mask following AREdit paper Eq. 4
+                    src_probs = cache_entry.src_probs
+                    # Compute mask: (P_src[Rk] - P_tgt[Rk]) > τ
+                    mask = self.compute_adaptive_mask(
+                        src_probs,
+                        tgt_probs,
+                        cache_entry.gt_indices,
+                        threshold=threshold,
+                        mode=mask_mode,
+                    )
+                    # Force preserve for first gamma scales
+                    if si < gamma:
+                        mask = torch.zeros_like(mask)
 
                 # Sample new tokens from target distribution
                 gen_indices = sample_from_logits(
