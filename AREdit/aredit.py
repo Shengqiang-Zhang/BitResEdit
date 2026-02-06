@@ -25,6 +25,7 @@ from .utils import compute_tv_distance, sample_from_logits
 @dataclass
 class CacheEntry:
     """Cache entry for a single scale."""
+
     # Store per-scale cached tensors and optional attention maps for visualization.
 
     scale_idx: int
@@ -41,6 +42,7 @@ class CacheEntry:
 @dataclass
 class EditCache:
     """Complete cache for source image."""
+
     # Track cached entries and prompt alignment metadata for visualization.
 
     entries: List[CacheEntry]
@@ -62,6 +64,7 @@ class EditCache:
 @dataclass
 class _AttentionRefineState:
     """Runtime state for attention refinement."""
+
     # Carry per-scale caches and alignment used by refined cross-attention.
 
     enabled: bool = False
@@ -79,6 +82,7 @@ class _AttentionRefineState:
 
 class _RefinedCrossAttention(nn.Module):
     """Cross-attention wrapper that captures and refines attention maps."""
+
     # Wrap CrossAttention to optionally override attention weights per the paper.
 
     def __init__(self, base: nn.Module, state: _AttentionRefineState):
@@ -286,6 +290,7 @@ class _RefinedCrossAttention(nn.Module):
         output = torch.stack(outputs, dim=0)
         return self.base.proj_drop(self.base.proj(output))
 
+
 class AREdit:
     """
     Training-Free Text-Guided Image Editing using Visual Autoregressive Model.
@@ -306,6 +311,7 @@ class AREdit:
         ...     target_prompt="a photo of a cat",
         ... )
     """
+
     # Provide the main AREdit editing pipeline and helpers.
 
     def __init__(
@@ -570,6 +576,7 @@ class AREdit:
         state.token_map = None
         state.apply_batch_indices = None
         state.apply_scales = None
+
     def _prepare_text_conditioning(
         self,
         text_cond: Tuple,
@@ -645,7 +652,7 @@ class AREdit:
                     # Skip if not divisible (e.g. 1x1 scale)
                     new_indices.append(idx)
                     continue
-                    
+
                 idx = idx.permute(0, 3, 1, 2)  # [B, D, 2H, 2W]
                 idx = F.pixel_unshuffle(idx, 2)  # [B, 4D, H, W]
                 idx = idx.permute(0, 2, 3, 1)  # [B, H, W, 4D]
@@ -936,8 +943,6 @@ class AREdit:
             self._enable_kv_caching(False)
             if cross_attn_extractor is not None:
                 cross_attn_extractor.clear()
-            if enable_attention_refinement:
-                self._disable_attention_refinement()
 
         return EditCache(
             entries=cache_entries,
@@ -1147,8 +1152,16 @@ class AREdit:
             # For bit labels, probs are [B, L*D, 2] and indices are 0 or 1
             # Gather the probability of the original bit value
             gt_flat_expanded = gt_flat.unsqueeze(-1).long()  # [B, L*D, 1]
-            src_prob_at_gt = torch.gather(src_probs, dim=-1, index=gt_flat_expanded).squeeze(-1)  # [B, L*D]
-            tgt_prob_at_gt = torch.gather(tgt_probs, dim=-1, index=gt_flat_expanded).squeeze(-1)  # [B, L*D]
+            src_prob_at_gt = torch.gather(
+                src_probs, dim=-1, index=gt_flat_expanded
+            ).squeeze(
+                -1
+            )  # [B, L*D]
+            tgt_prob_at_gt = torch.gather(
+                tgt_probs, dim=-1, index=gt_flat_expanded
+            ).squeeze(
+                -1
+            )  # [B, L*D]
 
             # Compute probability difference: if src assigns higher prob to original
             # token than target does, we should edit this position
@@ -1447,8 +1460,11 @@ class AREdit:
 
                 # Compute mask: (P_src[Rk] - P_tgt[Rk]) > τ
                 mask = self.compute_adaptive_mask(
-                    src_probs, tgt_probs, cache_entry.gt_indices,
-                    threshold=threshold, mode=mask_mode
+                    src_probs,
+                    tgt_probs,
+                    cache_entry.gt_indices,
+                    threshold=threshold,
+                    mode=mask_mode,
                 )
 
                 # Force preserve for first gamma scales
@@ -1558,12 +1574,8 @@ class AREdit:
                     codes = self.vae.quantizer.lfq.indices_to_codes(
                         idx_reshaped, label_type="bit_label"
                     )
-                    # Interpolate to final size before accumulation (consistent with other scales)
-                    summed_codes = summed_codes + F.interpolate(
-                        codes,
-                        size=vae_scale_schedule[-1],
-                        mode=self.vae.quantizer.z_interplote_up,
-                    )
+                    # No interpolation needed - last scale codes are already at final size
+                    summed_codes = summed_codes + codes
 
         finally:
             # Disable KV caching
