@@ -57,13 +57,21 @@ class VitExtractor:
     def _register_hooks(self):
         for block_idx, block in enumerate(self.model.blocks):
             if block_idx in self.layers_dict[VitExtractor.BLOCK_KEY]:
-                self.hook_handlers.append(block.register_forward_hook(self._get_block_hook()))
+                self.hook_handlers.append(
+                    block.register_forward_hook(self._get_block_hook())
+                )
             if block_idx in self.layers_dict[VitExtractor.ATTN_KEY]:
-                self.hook_handlers.append(block.attn.attn_drop.register_forward_hook(self._get_attn_hook()))
+                self.hook_handlers.append(
+                    block.attn.attn_drop.register_forward_hook(self._get_attn_hook())
+                )
             if block_idx in self.layers_dict[VitExtractor.QKV_KEY]:
-                self.hook_handlers.append(block.attn.qkv.register_forward_hook(self._get_qkv_hook()))
+                self.hook_handlers.append(
+                    block.attn.qkv.register_forward_hook(self._get_qkv_hook())
+                )
             if block_idx in self.layers_dict[VitExtractor.PATCH_IMD_KEY]:
-                self.hook_handlers.append(block.attn.register_forward_hook(self._get_patch_imd_hook()))
+                self.hook_handlers.append(
+                    block.attn.register_forward_hook(self._get_patch_imd_hook())
+                )
 
     def _clear_hooks(self):
         for handler in self.hook_handlers:
@@ -132,7 +140,9 @@ class VitExtractor:
         patch_num = self.get_patch_num(input_img_shape)
         head_num = self.get_head_num()
         embedding_dim = self.get_embedding_dim()
-        k = qkv.reshape(patch_num, 3, head_num, embedding_dim // head_num).permute(1, 2, 0, 3)[1]
+        k = qkv.reshape(patch_num, 3, head_num, embedding_dim // head_num).permute(
+            1, 2, 0, 3
+        )[1]
         return k
 
     def get_keys_from_input(self, input_img, layer_num):
@@ -163,10 +173,14 @@ class StructureDistanceCalculator(torch.nn.Module):
         self.device = device
         self.extractor = VitExtractor(model_name="dino_vitb8", device=device)
 
-        imagenet_norm = transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+        imagenet_norm = transforms.Normalize(
+            (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+        )
         global_resize_transform = Resize(224, max_size=480)
 
-        self.global_transform = transforms.Compose([global_resize_transform, imagenet_norm])
+        self.global_transform = transforms.Compose(
+            [global_resize_transform, imagenet_norm]
+        )
 
     def calculate_global_ssim_loss(self, img_pred, img_gt):
         """Calculate structure distance using DINO key self-similarity."""
@@ -175,8 +189,12 @@ class StructureDistanceCalculator(torch.nn.Module):
             a = self.global_transform(a)
             b = self.global_transform(b)
             with torch.no_grad():
-                target_keys_self_sim = self.extractor.get_keys_self_sim_from_input(a.unsqueeze(0), layer_num=11)
-            keys_ssim = self.extractor.get_keys_self_sim_from_input(b.unsqueeze(0), layer_num=11)
+                target_keys_self_sim = self.extractor.get_keys_self_sim_from_input(
+                    a.unsqueeze(0), layer_num=11
+                )
+            keys_ssim = self.extractor.get_keys_self_sim_from_input(
+                b.unsqueeze(0), layer_num=11
+            )
             loss += F.mse_loss(keys_ssim, target_keys_self_sim)
         return loss
 
@@ -210,7 +228,9 @@ class MetricsCalculator:
         if self._clip_calculator is None:
             from torchmetrics.multimodal import CLIPScore
 
-            self._clip_calculator = CLIPScore(model_name_or_path="openai/clip-vit-large-patch14").to(self.device)
+            self._clip_calculator = CLIPScore(
+                model_name_or_path="openai/clip-vit-large-patch14"
+            ).to(self.device)
         return self._clip_calculator
 
     @property
@@ -226,7 +246,9 @@ class MetricsCalculator:
         if self._lpips_calculator is None:
             from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
-            self._lpips_calculator = LearnedPerceptualImagePatchSimilarity(net_type="squeeze").to(self.device)
+            self._lpips_calculator = LearnedPerceptualImagePatchSimilarity(
+                net_type="squeeze"
+            ).to(self.device)
         return self._lpips_calculator
 
     @property
@@ -242,7 +264,9 @@ class MetricsCalculator:
         if self._ssim_calculator is None:
             from torchmetrics.image import StructuralSimilarityIndexMeasure
 
-            self._ssim_calculator = StructuralSimilarityIndexMeasure(data_range=1.0).to(self.device)
+            self._ssim_calculator = StructuralSimilarityIndexMeasure(data_range=1.0).to(
+                self.device
+            )
         return self._ssim_calculator
 
     @property
@@ -278,9 +302,10 @@ class MetricsCalculator:
         """Calculate PSNR between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert (
-            img_pred.shape == img_gt.shape
-        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
+        assert img_pred.shape == img_gt.shape, (
+            f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt:"
+            f" {img_gt.shape}"
+        )
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -289,8 +314,12 @@ class MetricsCalculator:
             mask_gt = np.array(mask_gt).astype(np.float32)
             img_gt = img_gt * mask_gt
 
-        img_pred_tensor = torch.tensor(img_pred).permute(2, 0, 1).unsqueeze(0).to(self.device)
-        img_gt_tensor = torch.tensor(img_gt).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        img_pred_tensor = (
+            torch.tensor(img_pred).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        )
+        img_gt_tensor = (
+            torch.tensor(img_gt).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        )
 
         score = self.psnr_metric_calculator(img_pred_tensor, img_gt_tensor)
         return score.cpu().item()
@@ -305,9 +334,10 @@ class MetricsCalculator:
         """Calculate LPIPS between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert (
-            img_pred.shape == img_gt.shape
-        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
+        assert img_pred.shape == img_gt.shape, (
+            f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt:"
+            f" {img_gt.shape}"
+        )
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -316,11 +346,17 @@ class MetricsCalculator:
             mask_gt = np.array(mask_gt).astype(np.float32)
             img_gt = img_gt * mask_gt
 
-        img_pred_tensor = torch.tensor(img_pred).permute(2, 0, 1).unsqueeze(0).to(self.device)
-        img_gt_tensor = torch.tensor(img_gt).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        img_pred_tensor = (
+            torch.tensor(img_pred).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        )
+        img_gt_tensor = (
+            torch.tensor(img_gt).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        )
 
         # LPIPS expects input in [-1, 1]
-        score = self.lpips_metric_calculator(img_pred_tensor * 2 - 1, img_gt_tensor * 2 - 1)
+        score = self.lpips_metric_calculator(
+            img_pred_tensor * 2 - 1, img_gt_tensor * 2 - 1
+        )
         return score.cpu().item()
 
     def calculate_mse(
@@ -333,9 +369,10 @@ class MetricsCalculator:
         """Calculate MSE between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert (
-            img_pred.shape == img_gt.shape
-        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
+        assert img_pred.shape == img_gt.shape, (
+            f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt:"
+            f" {img_gt.shape}"
+        )
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -347,7 +384,9 @@ class MetricsCalculator:
         img_pred_tensor = torch.tensor(img_pred).permute(2, 0, 1).to(self.device)
         img_gt_tensor = torch.tensor(img_gt).permute(2, 0, 1).to(self.device)
 
-        score = self.mse_metric_calculator(img_pred_tensor.contiguous(), img_gt_tensor.contiguous())
+        score = self.mse_metric_calculator(
+            img_pred_tensor.contiguous(), img_gt_tensor.contiguous()
+        )
         return score.cpu().item()
 
     def calculate_ssim(
@@ -360,9 +399,10 @@ class MetricsCalculator:
         """Calculate SSIM between predicted and ground truth images."""
         img_pred = np.array(img_pred).astype(np.float32) / 255
         img_gt = np.array(img_gt).astype(np.float32) / 255
-        assert (
-            img_pred.shape == img_gt.shape
-        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
+        assert img_pred.shape == img_gt.shape, (
+            f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt:"
+            f" {img_gt.shape}"
+        )
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -371,8 +411,12 @@ class MetricsCalculator:
             mask_gt = np.array(mask_gt).astype(np.float32)
             img_gt = img_gt * mask_gt
 
-        img_pred_tensor = torch.tensor(img_pred).permute(2, 0, 1).unsqueeze(0).to(self.device)
-        img_gt_tensor = torch.tensor(img_gt).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        img_pred_tensor = (
+            torch.tensor(img_pred).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        )
+        img_gt_tensor = (
+            torch.tensor(img_gt).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        )
 
         score = self.ssim_metric_calculator(img_pred_tensor, img_gt_tensor)
         return score.cpu().item()
@@ -385,11 +429,12 @@ class MetricsCalculator:
         mask_gt: Optional[np.ndarray] = None,
     ) -> float:
         """Calculate structure distance using DINO-ViT features."""
-        img_pred = np.array(img_pred).astype(np.float32)
-        img_gt = np.array(img_gt).astype(np.float32)
-        assert (
-            img_pred.shape == img_gt.shape
-        ), f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt: {img_gt.shape}"
+        img_pred = np.array(img_pred).astype(np.float32) / 255
+        img_gt = np.array(img_gt).astype(np.float32) / 255
+        assert img_pred.shape == img_gt.shape, (
+            f"Image shapes should be the same. img_pred: {img_pred.shape}, img_gt:"
+            f" {img_gt.shape}"
+        )
 
         if mask_pred is not None:
             mask_pred = np.array(mask_pred).astype(np.float32)
@@ -398,12 +443,18 @@ class MetricsCalculator:
             mask_gt = np.array(mask_gt).astype(np.float32)
             img_gt = img_gt * mask_gt
 
-        img_pred = torch.from_numpy(np.transpose(img_pred, axes=(2, 0, 1))).to(self.device)
+        img_pred = torch.from_numpy(np.transpose(img_pred, axes=(2, 0, 1))).to(
+            self.device
+        )
         img_gt = torch.from_numpy(np.transpose(img_gt, axes=(2, 0, 1))).to(self.device)
         img_pred = torch.unsqueeze(img_pred, 0)
         img_gt = torch.unsqueeze(img_gt, 0)
 
-        structure_distance = self.structure_distance_calculator.calculate_global_ssim_loss(img_gt, img_pred)
+        structure_distance = (
+            self.structure_distance_calculator.calculate_global_ssim_loss(
+                img_gt, img_pred
+            )
+        )
         return structure_distance.data.cpu().numpy()
 
 
@@ -472,24 +523,34 @@ def calculate_metric(
     if metric == "ssim":
         return metrics_calculator.calculate_ssim(src_image, tgt_image, None, None)
     if metric == "structure_distance":
-        return metrics_calculator.calculate_structure_distance(src_image, tgt_image, None, None)
+        return metrics_calculator.calculate_structure_distance(
+            src_image, tgt_image, None, None
+        )
 
     if metric == "psnr_unedit_part":
         if (1 - src_mask).sum() == 0 or (1 - tgt_mask).sum() == 0:
             return "nan"
-        return metrics_calculator.calculate_psnr(src_image, tgt_image, 1 - src_mask, 1 - tgt_mask)
+        return metrics_calculator.calculate_psnr(
+            src_image, tgt_image, 1 - src_mask, 1 - tgt_mask
+        )
     if metric == "lpips_unedit_part":
         if (1 - src_mask).sum() == 0 or (1 - tgt_mask).sum() == 0:
             return "nan"
-        return metrics_calculator.calculate_lpips(src_image, tgt_image, 1 - src_mask, 1 - tgt_mask)
+        return metrics_calculator.calculate_lpips(
+            src_image, tgt_image, 1 - src_mask, 1 - tgt_mask
+        )
     if metric == "mse_unedit_part":
         if (1 - src_mask).sum() == 0 or (1 - tgt_mask).sum() == 0:
             return "nan"
-        return metrics_calculator.calculate_mse(src_image, tgt_image, 1 - src_mask, 1 - tgt_mask)
+        return metrics_calculator.calculate_mse(
+            src_image, tgt_image, 1 - src_mask, 1 - tgt_mask
+        )
     if metric == "ssim_unedit_part":
         if (1 - src_mask).sum() == 0 or (1 - tgt_mask).sum() == 0:
             return "nan"
-        return metrics_calculator.calculate_ssim(src_image, tgt_image, 1 - src_mask, 1 - tgt_mask)
+        return metrics_calculator.calculate_ssim(
+            src_image, tgt_image, 1 - src_mask, 1 - tgt_mask
+        )
 
     if metric == "clip_similarity_source_image":
         return metrics_calculator.calculate_clip_similarity(src_image, src_prompt, None)
@@ -498,6 +559,8 @@ def calculate_metric(
     if metric == "clip_similarity_target_image_edit_part":
         if tgt_mask.sum() == 0:
             return "nan"
-        return metrics_calculator.calculate_clip_similarity(tgt_image, tgt_prompt, tgt_mask)
+        return metrics_calculator.calculate_clip_similarity(
+            tgt_image, tgt_prompt, tgt_mask
+        )
 
     raise ValueError(f"Unknown metric: {metric}")
