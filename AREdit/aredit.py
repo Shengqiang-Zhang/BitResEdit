@@ -1464,19 +1464,22 @@ class AREdit:
                 if gt_mask is not None:
                     # Use provided ground-truth mask, resized to current scale
                     # gt_mask is [H, W] or [1, H, W] with values in [0, 1]
-                    gt_mask_input = gt_mask.squeeze()  # [H, W]
+                    gt_mask_input = gt_mask.squeeze().to(self.device)  # [H, W]
                     if gt_mask_input.dim() != 2:
                         raise ValueError(
                             f"gt_mask should be 2D [H, W], got shape {gt_mask.shape}"
                         )
                     # Resize to current scale (h, w)
+                    # Use bilinear + threshold to avoid boundary artifacts from nearest sampling
                     gt_mask_resized = F.interpolate(
                         gt_mask_input.unsqueeze(0).unsqueeze(0).float(),
                         size=(pn[1], pn[2]),
-                        mode="nearest",
+                        mode="bilinear",
+                        align_corners=False,
                     )[
                         0, 0
                     ]  # Remove batch and channel dims: [1, 1, h, w] -> [h, w]
+                    gt_mask_resized = (gt_mask_resized > 0.5).float()  # Re-binarize
                     # Expand to [L*D] to match bit-level mask shape
                     L = pn[1] * pn[2]
                     D = cache_entry.gt_indices.shape[-1]  # Number of bits per token
