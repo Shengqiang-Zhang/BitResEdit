@@ -668,19 +668,28 @@ class AREdit:
         ca_kv: Tuple,
         scale_schedule: List[Tuple[int, int, int]],
         scale_idx: int,
+        cfg_insertion_layers: Optional[List[int]] = None,
+        cfg_scale: float = 1.0,
+        B: int = 1,
     ) -> torch.Tensor:
         """
         Run forward pass through transformer blocks for a single scale.
 
         Args:
-            x: Input hidden states [B, L, C]
+            x: Input hidden states [B, L, C] (or [2B, L, C] when using CFG)
             cond_BD_gss: Conditioning tensor
             ca_kv: Cross-attention key-value tuple
             scale_schedule: Full scale schedule
             scale_idx: Current scale index
+            cfg_insertion_layers: Optional list of absolute layer indices at which
+                to apply intermediate CFG merging (matching Infinity's pattern).
+                When provided, at each specified layer the hidden states are merged:
+                ``feat = cfg * feat[:B] + (1-cfg) * feat[B:]`` then re-duplicated.
+            cfg_scale: CFG guidance scale, used only with cfg_insertion_layers.
+            B: Real batch size (without CFG duplication), used to split pos/neg.
 
         Returns:
-            Output hidden states [B, L, C]
+            Output hidden states [B, L, C] (or [2B, L, C])
         """
         # Update attention refinement state with the current scale index.
         if hasattr(self, "_attn_refine_state") and self._attn_refine_state is not None:
@@ -693,9 +702,13 @@ class AREdit:
                 tuple(scale_schedule[: (scale_idx + 1)]), None
             )
 
+        if cfg_insertion_layers is None:
+            cfg_insertion_layers = []
+
         # Run through blocks
         # Handle both cases: num_block_chunks == 1 (uses self.blocks) and > 1 (uses self.block_chunks)
         feat = x
+        layer_idx = 0
         with torch.amp.autocast("cuda", dtype=self.dtype):
             if self.model.num_block_chunks == 1:
                 # When num_block_chunks == 1, model uses self.blocks (flat ModuleList)
@@ -720,6 +733,12 @@ class AREdit:
                         rope2d_freqs_grid=self.model.rope2d_freqs_grid,
                         scale_ind=scale_idx,
                     )
+
+                    # Intermediate-layer CFG (matching Infinity L733-736)
+                    if cfg_scale != 1.0 and layer_idx in cfg_insertion_layers:
+                        feat = cfg_scale * feat[:B] + (1 - cfg_scale) * feat[B:]
+                        feat = torch.cat((feat, feat), dim=0)
+                    layer_idx += 1
             else:
                 # When num_block_chunks > 1, model uses self.block_chunks (MultipleLayers wrappers)
                 for block_idx, block_chunk in enumerate(self.model.block_chunks):
@@ -745,6 +764,12 @@ class AREdit:
                             rope2d_freqs_grid=self.model.rope2d_freqs_grid,
                             scale_ind=scale_idx,
                         )
+
+                        # Intermediate-layer CFG (matching Infinity L733-736)
+                        if cfg_scale != 1.0 and layer_idx in cfg_insertion_layers:
+                            feat = cfg_scale * feat[:B] + (1 - cfg_scale) * feat[B:]
+                            feat = torch.cat((feat, feat), dim=0)
+                        layer_idx += 1
 
         return feat
 
@@ -1225,6 +1250,7 @@ class AREdit:
         cross_attn_layers: Optional[List[int]] = None,
         return_intermediates: bool = False,
         gt_mask: Optional[torch.Tensor] = None,
+        cfg_insertion_layer: int = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, dict]]:
         """
         Main editing method.
@@ -1259,6 +1285,10 @@ class AREdit:
                 When provided, this mask is resized to each scale and used instead of computing
                 the adaptive probability-based mask. This allows using segmentation masks or
                 user-provided edit regions.
+            cfg_insertion_layer: Controls where CFG is applied (matching Infinity's convention).
+                0 = apply CFG on logits (default, current behavior).
+                Negative int (e.g. -5) = apply CFG at the Nth-to-last transformer layer's
+                hidden states, skipping logits-level CFG.
 
         Returns:
             Edited image tensor [1, 3, H, W] in [0, 1]
@@ -1344,6 +1374,25 @@ class AREdit:
             tgt_text_cond
         )
 
+        # Parse cfg_insertion_layer following Infinity's convention (L681-695)
+        add_cfg_on_logits = False
+        abs_cfg_insertion_layers: List[int] = []
+        if cfg_insertion_layer == 0:
+            add_cfg_on_logits = True
+        elif cfg_insertion_layer < 0:
+            num_layers = len(self.model.unregistered_blocks)
+            abs_layer = num_layers + cfg_insertion_layer
+            assert abs_layer > 0, (
+                f"cfg_insertion_layer={cfg_insertion_layer} is invalid "
+                f"(model has {num_layers} layers)"
+            )
+            abs_cfg_insertion_layers.append(abs_layer)
+        else:
+            raise ValueError(
+                f"cfg_insertion_layer={cfg_insertion_layer} is not valid. "
+                "Use 0 for logits-level CFG or a negative int for layer-level CFG."
+            )
+
         # Prepare batched conditioning for CFG (following Infinity's autoregressive_infer_cfg)
         # When CFG is enabled, we batch positive and negative together to share KV cache
         use_cfg = cfg != 1.0
@@ -1418,9 +1467,33 @@ class AREdit:
                 # Forward through blocks with batched conditioning
                 # Both positive and negative are processed together, sharing the KV cache
                 hidden = self._forward_blocks(
-                    last_stage, batched_cond_BD_gss, batched_ca_kv, scale_schedule, si
+                    last_stage,
+                    batched_cond_BD_gss,
+                    batched_ca_kv,
+                    scale_schedule,
+                    si,
+                    cfg_insertion_layers=abs_cfg_insertion_layers if use_cfg else None,
+                    cfg_scale=cfg,
+                    B=B,
                 )
-                logits = self._get_logits(hidden, batched_cond_BD)
+
+                # Compute logits: dispatch based on CFG mode
+                if use_cfg and add_cfg_on_logits:
+                    # Logits-level CFG: compute logits for both branches, then merge
+                    logits = self._get_logits(hidden, batched_cond_BD)
+                    tgt_logits = logits[:B]
+                    neg_logits = logits[B:]
+                    # CFG: logits = cfg * tgt + (1 - cfg) * neg
+                    logits_gen = neg_logits + cfg * (tgt_logits - neg_logits)
+                    mask_logits = tgt_logits
+                elif use_cfg:
+                    # Intermediate-layer CFG: guidance already merged in hidden states,
+                    # compute logits from positive branch only (matching Infinity L744)
+                    logits_gen = self._get_logits(hidden[:B], batched_cond_BD[:B])
+                    mask_logits = logits_gen
+                else:
+                    logits_gen = self._get_logits(hidden, batched_cond_BD)
+                    mask_logits = logits_gen
 
                 if cross_attn_extractor is not None:
                     cross_attn_maps = cross_attn_extractor.get_attention_maps(
@@ -1434,19 +1507,6 @@ class AREdit:
                         }
                     else:
                         cache_entry.tgt_cross_attn_maps = {}
-
-                # Apply CFG at the logits level (not with separate forward passes)
-                if use_cfg:
-                    # Split logits back to positive and negative
-                    tgt_logits = logits[:B]
-                    neg_logits = logits[B:]
-
-                    # CFG: logits = neg + cfg * (tgt - neg)
-                    logits_gen = neg_logits + cfg * (tgt_logits - neg_logits)
-                    mask_logits = tgt_logits
-                else:
-                    logits_gen = logits
-                    mask_logits = logits
 
                 # Handle bit labels
                 if self.model.use_bit_label:
