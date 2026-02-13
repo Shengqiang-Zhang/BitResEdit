@@ -167,6 +167,15 @@ class _RefinedCrossAttention(nn.Module):
                     attn_weights.shape[1], -1
                 )
 
+        # Renormalize rows so each still sums to 1 after column replacement
+        for b in batch_indices:
+            if b >= attn_weights.shape[0]:
+                continue
+            tgt_len = seq_lens[b]
+            row_sums = attn_weights[b, :, :, :tgt_len].sum(dim=-1, keepdim=True)
+            row_sums = row_sums.clamp(min=1e-8)
+            attn_weights[b, :, :, :tgt_len] = attn_weights[b, :, :, :tgt_len] / row_sums
+
         return attn_weights
 
     def _compute_attention_weights(
