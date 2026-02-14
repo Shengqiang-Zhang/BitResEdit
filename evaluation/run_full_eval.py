@@ -784,11 +784,9 @@ def main() -> None:
     if not args.skip_eval:
         eval_device = args.eval_device
         if eval_device is None:
-            eval_device = f"cuda:{gpu_ids[0]}" if torch.cuda.is_available() else "cpu"
-
-        # Set CUDA_VISIBLE_DEVICES for eval to the first GPU
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_ids[0])
-        eval_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            # Default: remap the first listed GPU to cuda:0 via CUDA_VISIBLE_DEVICES
+            os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_ids[0])
+            eval_device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
         metrics_rows = evaluate_all(
             items=items,
