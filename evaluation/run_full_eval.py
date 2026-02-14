@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+"""
+Comprehensive PIE-Bench evaluation script.
+
+Runs image editing on a fixed sample of PIE-Bench examples, evaluates results
+with PIE-Bench metrics + blur metrics, and generates scale-by-scale comparison
+figures.
+
+Usage:
+    # Basic run with AREdit on GPU 7
+    python evaluation/run_full_eval.py --method aredit --gpus 7 \
+        --output-dir test_outputs/aredit_eval
+
+    # Multi-GPU with 50 samples
+    python evaluation/run_full_eval.py --method aredit --gpus 6,7 \
+        --output-dir test_outputs/aredit_eval --num-samples 50
+
+    # Skip inference (evaluate existing results only)
+    python evaluation/run_full_eval.py --method aredit --gpus 7 \
+        --output-dir test_outputs/aredit_eval --skip-inference
+
+    # AVSI Robust method
+    python evaluation/run_full_eval.py --method avsi_robust --gpus 6,7 \
+        --output-dir test_outputs/avsi_eval --num-samples 50
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import multiprocessing as mp
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from PIL import Image
+
+# ---------------------------------------------------------------------------
+# Ensure project root is importable
+# ---------------------------------------------------------------------------
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _SCRIPT_DIR.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
+from evaluation.metrics import brenner_gradient, cpbd, tenengrad, variance_of_laplacian
+from evaluation.metrics_calculator import (
+    MetricsCalculator,
+    calculate_metric,
+    mask_decode,
+)
+
+# Only used inside worker processes (deferred import to avoid CUDA init in main)
+# from AREdit.utils import get_scale_schedule_from_resolution, load_image, save_image
+
+matplotlib.use("Agg")  # non-interactive backend
+
+# ---------------------------------------------------------------------------
+# PIE-Bench metric names
+# ---------------------------------------------------------------------------
+PIE_BENCH_METRICS = [
+    "structure_distance",
+    "psnr_unedit_part",
+    "lpips_unedit_part",
+    "mse_unedit_part",
+    "ssim_unedit_part",
+    "clip_similarity_source_image",
+    "clip_similarity_target_image",
+    "clip_similarity_target_image_edit_part",
+]
+
+BLUR_METRICS = [
+    "vol",  # variance of Laplacian
+    "tenengrad",
+    "brenner",
+    "cpbd",
+]
+
+ALL_METRICS = PIE_BENCH_METRICS + BLUR_METRICS
+
+
+# ===================================================================
+# Sampling
+# ===================================================================
+
+
+def sample_examples(
+    annotation_file: Dict[str, Any],
+    num_samples: Optional[int],
+    seed: int,
+    output_dir: Path,
+) -> Dict[str, Any]:
+    """Return a fixed set of example keys, caching them to disk.
+
+    On the first call the sampled keys are written to
+    ``output_dir/sampled_keys.json``.  Subsequent calls load them from disk
+    so that the exact same examples are always used.
+    """
+    cache_path = output_dir / "sampled_keys.json"
+
+    if cache_path.exists():
+        with open(cache_path) as f:
+            saved = json.load(f)
+        cached_keys: List[str] = saved["keys"]
+        # Only keep keys that still exist in the annotation file
+        valid_keys = [k for k in cached_keys if k in annotation_file]
+        print(f"[Sampling] Loaded {len(valid_keys)} cached keys from {cache_path}")
+        return {k: annotation_file[k] for k in valid_keys}
+
+    all_keys = list(annotation_file.keys())
+    if num_samples is not None and num_samples < len(all_keys):
+        # Stratified sampling: pick proportionally from each category
+        rng = np.random.RandomState(seed)
+        by_cat: Dict[str, List[str]] = {}
+        for k, v in annotation_file.items():
+            cat = v["editing_type_id"]
+            by_cat.setdefault(cat, []).append(k)
+
+        sampled_keys: List[str] = []
+        remaining = num_samples
+        cats = sorted(by_cat.keys())
+        for i, cat in enumerate(cats):
+            # Distribute remaining evenly across remaining categories
+            per_cat = remaining // (len(cats) - i)
+            chosen = rng.choice(
+                by_cat[cat], size=min(per_cat, len(by_cat[cat])), replace=False
+            ).tolist()
+            sampled_keys.extend(chosen)
+            remaining -= len(chosen)
+
+        # Deterministic sort so order is reproducible
+        sampled_keys.sort()
+    else:
+        sampled_keys = sorted(all_keys)
+
+    # Save
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(cache_path, "w") as f:
+        json.dump(
+            {"seed": seed, "num_samples": num_samples, "keys": sampled_keys},
+            f,
+            indent=2,
+        )
+    print(
+        f"[Sampling] Sampled {len(sampled_keys)} keys (seed={seed}), saved to"
+        f" {cache_path}"
+    )
+
+    return {k: annotation_file[k] for k in sampled_keys}
+
+
+# ===================================================================
+# Inference workers  (reuses patterns from run_pie_bench.py)
+# ===================================================================
+
+
+def _build_hydra_cfg(method: str, device: str = "cuda:0") -> Any:
+    """Build an OmegaConf config that mirrors the Hydra YAML defaults."""
+    from omegaconf import OmegaConf
+
+    # Load the three default YAML files
+    conf_dir = _SCRIPT_DIR / "conf"
+    base = OmegaConf.load(conf_dir / "config.yaml")
+    model_cfg = OmegaConf.load(conf_dir / "model" / "default.yaml")
+    edit_cfg = OmegaConf.load(conf_dir / "edit" / "default.yaml")
+    logging_cfg = OmegaConf.load(conf_dir / "logging" / "default.yaml")
+
+    cfg = OmegaConf.merge(
+        base, {"model": model_cfg, "edit": edit_cfg, "logging": logging_cfg}
+    )
+    cfg.method = method
+    cfg.runtime.device = device
+    # Disable wandb entirely
+    cfg.logging.mode = "disabled"
+    return cfg
+
+
+def worker_inference(
+    gpu_id: int,
+    items: List[Tuple[str, Dict]],
+    method: str,
+    data_path_str: str,
+    output_path_str: str,
+    worker_idx: int,
+    total_workers: int,
+) -> Tuple[int, int, int, float]:
+    """Run editing on a single GPU for a chunk of items."""
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+
+    from omegaconf import OmegaConf
+
+    cfg = _build_hydra_cfg(method, device="cuda:0")
+
+    print(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
+    print(f"[Worker {worker_idx}/{total_workers}] Processing {len(items)} images")
+
+    # Lazy imports to avoid CUDA init in main process
+    from AREdit.utils import get_scale_schedule_from_resolution, load_image, save_image
+    from evaluation.run_pie_bench import call_edit_image, create_editor, load_models
+
+    infinity, vae, text_encoder, text_tokenizer = load_models(cfg)
+    editor = create_editor(method, infinity, vae, text_encoder, text_tokenizer, cfg)
+
+    data_path = Path(data_path_str)
+    output_path = Path(output_path_str)
+
+    processed = 0
+    skipped = 0
+    failed = 0
+    total_time = 0.0
+
+    for idx, (key, item) in enumerate(items):
+        image_path = item["image_path"]
+        original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
+        editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
+
+        output_image_path = output_path / image_path
+        output_image_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if output_image_path.exists():
+            print(
+                f"[Worker {worker_idx}][{idx + 1}/{len(items)}] Skipping {key} (exists)"
+            )
+            skipped += 1
+            continue
+
+        print(f"\n[Worker {worker_idx}][{idx + 1}/{len(items)}] Processing {key}")
+
+        try:
+            src_image_path = data_path / "annotation_images" / image_path
+            image = load_image(
+                str(src_image_path), size=cfg.runtime.size, device=cfg.runtime.device
+            )
+
+            start_time = time.time()
+
+            _, _, img_h, img_w = image.shape
+            scale_schedule = get_scale_schedule_from_resolution(
+                img_h, img_w, pn=cfg.runtime.pn
+            )
+            scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
+
+            # Load GT mask for AREdit if mask data exists
+            gt_mask = None
+            if method == "aredit" and cfg.edit.get("use_gt_mask", False):
+                mask_rle = item.get("mask")
+                if mask_rle is not None:
+                    edit_mask = mask_decode(mask_rle, image_shape=(img_h, img_w))
+                    gt_mask = torch.from_numpy(edit_mask).float().to(cfg.runtime.device)
+
+            edited_image = call_edit_image(
+                editor=editor,
+                method=method,
+                image=image,
+                source_prompt=original_prompt,
+                target_prompt=editing_prompt,
+                cfg=cfg,
+                scale_schedule=scale_schedule,
+                gt_mask=gt_mask,
+            )
+            edit_time = time.time() - start_time
+            total_time += edit_time
+
+            save_image(edited_image, str(output_image_path))
+            processed += 1
+
+            print(f"  Saved to {output_image_path} ({edit_time:.2f}s)")
+
+        except Exception as e:
+            print(f"  ERROR: {e}")
+            traceback.print_exc()
+            failed += 1
+            continue
+
+    print(
+        f"\n[Worker {worker_idx}] Done: {processed} processed, {skipped} skipped, "
+        f"{failed} failed, {total_time:.1f}s total"
+    )
+    return processed, skipped, failed, total_time
+
+
+def run_inference(
+    method: str,
+    gpu_ids: List[int],
+    items: Dict[str, Any],
+    data_path: Path,
+    output_images_dir: Path,
+) -> None:
+    """Dispatch inference across GPUs."""
+    items_list = list(items.items())
+    num_gpus = len(gpu_ids)
+    chunk_size = (len(items_list) + num_gpus - 1) // num_gpus
+
+    worker_args = []
+    for i, gpu_id in enumerate(gpu_ids):
+        start = i * chunk_size
+        end = min((i + 1) * chunk_size, len(items_list))
+        chunk = items_list[start:end]
+        if chunk:
+            worker_args.append(
+                (
+                    gpu_id,
+                    chunk,
+                    method,
+                    str(data_path),
+                    str(output_images_dir),
+                    i + 1,
+                    num_gpus,
+                )
+            )
+
+    if len(worker_args) == 1:
+        # Single-GPU: run directly (easier debugging)
+        worker_inference(*worker_args[0])
+    else:
+        print(
+            f"\n[Inference] Distributing {len(items_list)} images across"
+            f" {num_gpus} GPUs"
+        )
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(processes=len(worker_args)) as pool:
+            results = pool.starmap(worker_inference, worker_args)
+
+        total_proc = sum(r[0] for r in results)
+        total_skip = sum(r[1] for r in results)
+        total_fail = sum(r[2] for r in results)
+        total_t = sum(r[3] for r in results)
+        print(
+            f"\n[Inference] Summary: {total_proc} processed, {total_skip} skipped, "
+            f"{total_fail} failed, {total_t:.1f}s total"
+        )
+
+
+# ===================================================================
+# Evaluation
+# ===================================================================
+
+
+def evaluate_all(
+    items: Dict[str, Any],
+    data_path: Path,
+    output_images_dir: Path,
+    device: str,
+    image_size: int = 512,
+) -> List[Dict[str, Any]]:
+    """Compute PIE-Bench + blur metrics for every image.
+
+    Returns a list of dicts, one per image, with all metric values.
+    """
+    print("\n" + "=" * 70)
+    print("Evaluating edited images...")
+    print("=" * 70)
+
+    metrics_calculator = MetricsCalculator(device)
+    src_folder = data_path / "annotation_images"
+
+    rows: List[Dict[str, Any]] = []
+    total = len(items)
+
+    for idx, (key, item) in enumerate(items.items()):
+        image_path = item["image_path"]
+        category = item["editing_type_id"]
+        original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
+        editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
+
+        src_path = src_folder / image_path
+        tgt_path = output_images_dir / image_path
+
+        if not tgt_path.exists():
+            print(f"[{idx + 1}/{total}] Missing: {key}")
+            continue
+
+        print(f"[{idx + 1}/{total}] Evaluating: {key} (cat {category})")
+
+        try:
+            src_img = Image.open(src_path)
+            tgt_img = Image.open(tgt_path)
+
+            target_size = (image_size, image_size)
+            if src_img.size != target_size:
+                src_img = src_img.resize(target_size, Image.Resampling.LANCZOS)
+            if tgt_img.size != target_size:
+                tgt_img = tgt_img.resize(target_size, Image.Resampling.LANCZOS)
+
+            # Decode mask
+            mask = mask_decode(item["mask"], image_shape=(image_size, image_size))
+            mask_3ch = mask[:, :, np.newaxis].repeat(3, axis=2)
+
+            row: Dict[str, Any] = {"file_id": key, "category": category}
+
+            # --- PIE-Bench metrics ---
+            for metric_name in PIE_BENCH_METRICS:
+                value = calculate_metric(
+                    metrics_calculator,
+                    metric_name,
+                    src_img,
+                    tgt_img,
+                    mask_3ch,
+                    mask_3ch,
+                    original_prompt,
+                    editing_prompt,
+                )
+                # calculate_metric may return ndarray; convert to scalar
+                if isinstance(value, np.ndarray):
+                    value = (
+                        float(value.item()) if value.size == 1 else float(value.mean())
+                    )
+                row[metric_name] = value
+
+            # --- Blur metrics on *edited* image ---
+            tgt_cv = cv2.cvtColor(np.array(tgt_img), cv2.COLOR_RGB2BGR)
+            row["vol"] = variance_of_laplacian(tgt_cv)
+            row["tenengrad"] = tenengrad(tgt_cv)
+            row["brenner"] = brenner_gradient(tgt_cv)
+            row["cpbd"] = cpbd(tgt_cv)
+
+            rows.append(row)
+
+        except Exception as e:
+            print(f"  ERROR: {e}")
+            traceback.print_exc()
+            continue
+
+    print(f"\n[Evaluation] Computed metrics for {len(rows)}/{total} images")
+    return rows
+
+
+# ===================================================================
+# Comparison figures
+# ===================================================================
+
+
+def create_comparison_figure(
+    src_path: Path,
+    tgt_path: Path,
+    key: str,
+    source_prompt: str,
+    target_prompt: str,
+    scale_schedule: List[Tuple[int, int, int]],
+    save_path: Path,
+    row_metrics: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Create and save a scale-by-scale comparison figure.
+
+    Row 1: original image resized to each scale
+    Row 2: edited image resized to each scale
+    """
+    src_img = Image.open(src_path).convert("RGB")
+    tgt_img = Image.open(tgt_path).convert("RGB")
+
+    n_scales = len(scale_schedule)
+    fig, axes = plt.subplots(2, n_scales, figsize=(3 * n_scales, 7))
+
+    # Handle single-scale edge case
+    if n_scales == 1:
+        axes = axes.reshape(2, 1)
+
+    for col, (_, sh, sw) in enumerate(scale_schedule):
+        # Pixel resolution (tokens * 16)
+        ph, pw = sh * 16, sw * 16
+        src_resized = src_img.resize((pw, ph), Image.Resampling.LANCZOS)
+        tgt_resized = tgt_img.resize((pw, ph), Image.Resampling.LANCZOS)
+
+        axes[0, col].imshow(src_resized)
+        axes[0, col].set_title(f"Scale {col}\n{ph}×{pw}", fontsize=8)
+        axes[0, col].axis("off")
+
+        axes[1, col].imshow(tgt_resized)
+        axes[1, col].axis("off")
+
+    axes[0, 0].set_ylabel("Original", fontsize=10, rotation=90, labelpad=15)
+    axes[1, 0].set_ylabel("Edited", fontsize=10, rotation=90, labelpad=15)
+
+    # Title
+    title_lines = [
+        f"Key: {key}",
+        f"Src: {source_prompt[:80]}",
+        f"Tgt: {target_prompt[:80]}",
+    ]
+    if row_metrics:
+        metric_strs = []
+        for m in [
+            "structure_distance",
+            "psnr_unedit_part",
+            "clip_similarity_target_image",
+            "vol",
+        ]:
+            v = row_metrics.get(m)
+            if v is not None and v != "nan":
+                metric_strs.append(f"{m}: {float(v):.4f}")
+        if metric_strs:
+            title_lines.append(" | ".join(metric_strs))
+
+    fig.suptitle("\n".join(title_lines), fontsize=8, y=0.99, va="top")
+    fig.tight_layout(rect=[0, 0, 1, 0.88])
+
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_comparison_figures(
+    items: Dict[str, Any],
+    data_path: Path,
+    output_images_dir: Path,
+    comparisons_dir: Path,
+    metrics_rows: List[Dict[str, Any]],
+    image_size: int = 512,
+) -> None:
+    """Generate comparison figures for all evaluated examples."""
+    from AREdit.utils import get_scale_schedule_from_resolution
+
+    print("\n[Comparisons] Generating scale-by-scale comparison figures...")
+
+    # Build lookup for metric rows
+    metrics_by_key = {r["file_id"]: r for r in metrics_rows}
+
+    # Compute default scale schedule from image_size
+    scale_schedule = get_scale_schedule_from_resolution(image_size, image_size, pn="1M")
+    scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
+
+    count = 0
+    for key, item in items.items():
+        image_path = item["image_path"]
+        src_path = data_path / "annotation_images" / image_path
+        tgt_path = output_images_dir / image_path
+
+        if not tgt_path.exists():
+            continue
+
+        original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
+        editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
+
+        # Mirror directory structure in comparisons
+        save_path = comparisons_dir / Path(image_path).with_suffix(".png")
+
+        create_comparison_figure(
+            src_path=src_path,
+            tgt_path=tgt_path,
+            key=key,
+            source_prompt=original_prompt,
+            target_prompt=editing_prompt,
+            scale_schedule=scale_schedule,
+            save_path=save_path,
+            row_metrics=metrics_by_key.get(key),
+        )
+        count += 1
+
+    print(f"[Comparisons] Saved {count} comparison figures to {comparisons_dir}")
+
+
+# ===================================================================
+# Aggregation & reporting
+# ===================================================================
+
+
+def aggregate_results(
+    rows: List[Dict[str, Any]],
+    annotation_file: Dict[str, Any],
+) -> Dict[str, Dict[str, float]]:
+    """Aggregate metric results: overall + per-category means."""
+    summary: Dict[str, Dict[str, float]] = {}
+
+    # Group by category
+    by_cat: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        cat = str(r.get("category", "unknown"))
+        by_cat.setdefault(cat, []).append(r)
+
+    for cat, cat_rows in sorted(by_cat.items()):
+        summary[cat] = {}
+        for m in ALL_METRICS:
+            vals = [
+                float(r[m])
+                for r in cat_rows
+                if m in r and r[m] != "nan" and np.isfinite(float(r[m]))
+            ]
+            summary[cat][m] = float(np.mean(vals)) if vals else float("nan")
+
+    # Overall
+    summary["overall"] = {}
+    for m in ALL_METRICS:
+        vals = [
+            float(r[m])
+            for r in rows
+            if m in r and r[m] != "nan" and np.isfinite(float(r[m]))
+        ]
+        summary["overall"][m] = float(np.mean(vals)) if vals else float("nan")
+
+    return summary
+
+
+def save_results(
+    rows: List[Dict[str, Any]],
+    summary: Dict[str, Dict[str, float]],
+    output_dir: Path,
+) -> None:
+    """Write metrics.csv and summary.json."""
+    # Per-image CSV
+    csv_path = output_dir / "metrics.csv"
+    if rows:
+        fieldnames = ["file_id", "category"] + ALL_METRICS
+        with open(csv_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"[Results] Per-image metrics saved to {csv_path}")
+
+    # Summary JSON
+    summary_path = output_dir / "summary.json"
+    with open(summary_path, "w") as f:
+        json.dump(summary, f, indent=2)
+    print(f"[Results] Summary saved to {summary_path}")
+
+
+def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
+    """Pretty-print a summary table to stdout."""
+    print("\n" + "=" * 70)
+    print("Results Summary (Mean values)")
+    print("=" * 70)
+
+    # Shorter display names
+    display = {m: m[:22] for m in ALL_METRICS}
+
+    header = ["Category"] + [display[m] for m in ALL_METRICS]
+    col_w = 24
+    print(" | ".join(f"{h:>{col_w}}" for h in header))
+    print("-" * (col_w + 3) * (len(ALL_METRICS) + 1))
+
+    for cat in sorted(k for k in summary if k != "overall"):
+        row = [f"Cat {cat}"] + [
+            (
+                f"{summary[cat].get(m, float('nan')):.4f}"
+                if np.isfinite(summary[cat].get(m, float("nan")))
+                else "nan"
+            )
+            for m in ALL_METRICS
+        ]
+        print(" | ".join(f"{v:>{col_w}}" for v in row))
+
+    print("-" * (col_w + 3) * (len(ALL_METRICS) + 1))
+    row = ["Overall"] + [
+        (
+            f"{summary['overall'].get(m, float('nan')):.4f}"
+            if np.isfinite(summary["overall"].get(m, float("nan")))
+            else "nan"
+        )
+        for m in ALL_METRICS
+    ]
+    print(" | ".join(f"{v:>{col_w}}" for v in row))
+    print("=" * 70)
+
+
+# ===================================================================
+# Main
+# ===================================================================
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Comprehensive PIE-Bench evaluation script",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--method",
+        type=str,
+        default="aredit",
+        choices=["aredit", "avsi_robust"],
+        help="Editing method (default: aredit)",
+    )
+    parser.add_argument(
+        "--gpus",
+        type=str,
+        required=True,
+        help="Comma-separated GPU IDs, e.g. '6,7'",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        required=True,
+        help="Directory for results (edited images, metrics, comparisons)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default="data/PIE-Bench_v1",
+        help="Path to PIE-Bench data (default: data/PIE-Bench_v1)",
+    )
+    parser.add_argument(
+        "--num-samples",
+        type=int,
+        default=None,
+        help="Number of examples to sample (default: all)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Seed for deterministic sampling (default: 42)",
+    )
+    parser.add_argument(
+        "--skip-inference",
+        action="store_true",
+        help="Skip editing, only evaluate existing results",
+    )
+    parser.add_argument(
+        "--skip-eval",
+        action="store_true",
+        help="Skip metric evaluation",
+    )
+    parser.add_argument(
+        "--skip-comparisons",
+        action="store_true",
+        help="Skip comparison figure generation",
+    )
+    parser.add_argument(
+        "--eval-device",
+        type=str,
+        default=None,
+        help="Device for evaluation (default: cuda on first listed GPU)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    # Parse GPU IDs
+    gpu_ids = [int(g.strip()) for g in args.gpus.split(",")]
+
+    # Resolve paths
+    data_path = Path(args.data_dir).resolve()
+    output_dir = Path(args.output_dir).resolve()
+    output_images_dir = output_dir / "annotation_images"
+    comparisons_dir = output_dir / "comparisons"
+
+    print("=" * 70)
+    print(f"Comprehensive PIE-Bench Evaluation: {args.method.upper()}")
+    print(f"  GPUs:       {gpu_ids}")
+    print(f"  Data:       {data_path}")
+    print(f"  Output:     {output_dir}")
+    print(f"  Samples:    {args.num_samples or 'all'}")
+    print(f"  Seed:       {args.seed}")
+    print(f"  Skip infer: {args.skip_inference}")
+    print("=" * 70)
+
+    # Load annotations
+    mapping_path = data_path / "mapping_file.json"
+    if not mapping_path.exists():
+        print(f"ERROR: Mapping file not found: {mapping_path}")
+        sys.exit(1)
+
+    with open(mapping_path) as f:
+        annotation_file = json.load(f)
+    print(f"Loaded {len(annotation_file)} annotations")
+
+    # Sample examples
+    items = sample_examples(annotation_file, args.num_samples, args.seed, output_dir)
+    print(f"Working with {len(items)} examples")
+
+    # ---- Phase 1: Inference ----
+    if not args.skip_inference:
+        output_images_dir.mkdir(parents=True, exist_ok=True)
+        run_inference(
+            method=args.method,
+            gpu_ids=gpu_ids,
+            items=items,
+            data_path=data_path,
+            output_images_dir=output_images_dir,
+        )
+    else:
+        print("\n[Inference] Skipped (--skip-inference)")
+
+    # ---- Phase 2: Evaluation ----
+    metrics_rows: List[Dict[str, Any]] = []
+    if not args.skip_eval:
+        eval_device = args.eval_device
+        if eval_device is None:
+            eval_device = f"cuda:{gpu_ids[0]}" if torch.cuda.is_available() else "cpu"
+
+        # Set CUDA_VISIBLE_DEVICES for eval to the first GPU
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_ids[0])
+        eval_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+        metrics_rows = evaluate_all(
+            items=items,
+            data_path=data_path,
+            output_images_dir=output_images_dir,
+            device=eval_device,
+        )
+
+        if metrics_rows:
+            summary = aggregate_results(metrics_rows, annotation_file)
+            save_results(metrics_rows, summary, output_dir)
+            print_summary_table(summary)
+        else:
+            print("[Evaluation] No metrics computed — no edited images found.")
+    else:
+        print("\n[Evaluation] Skipped (--skip-eval)")
+
+    # ---- Phase 3: Comparison figures ----
+    if not args.skip_comparisons:
+        save_comparison_figures(
+            items=items,
+            data_path=data_path,
+            output_images_dir=output_images_dir,
+            comparisons_dir=comparisons_dir,
+            metrics_rows=metrics_rows,
+        )
+    else:
+        print("\n[Comparisons] Skipped (--skip-comparisons)")
+
+    print("\n" + "=" * 70)
+    print("Done!")
+    print(f"  Output directory: {output_dir}")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
