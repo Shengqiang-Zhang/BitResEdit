@@ -51,6 +51,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
+from evaluation.artifact_score import ArtifactMetricColumns, add_artifact_score_to_rows
 from evaluation.metrics import brenner_gradient, cpbd, tenengrad, variance_of_laplacian
 from evaluation.metrics_calculator import (
     MetricsCalculator,
@@ -84,7 +85,17 @@ BLUR_METRICS = [
     "cpbd",
 ]
 
-ALL_METRICS = PIE_BENCH_METRICS + BLUR_METRICS
+ARTIFACT_COMPONENT_METRICS = [
+    "niqe",
+    "brisque",
+    "lpips_bg",
+    "gmsd_bg",
+    "musiq",
+]
+
+ARTIFACT_METRICS = ARTIFACT_COMPONENT_METRICS + ["artifact_score"]
+
+ALL_METRICS = PIE_BENCH_METRICS + BLUR_METRICS + ARTIFACT_METRICS
 
 
 # ===================================================================
@@ -351,7 +362,7 @@ def evaluate_all(
     device: str,
     image_size: int = 512,
 ) -> List[Dict[str, Any]]:
-    """Compute PIE-Bench + blur metrics for every image.
+    """Compute PIE-Bench + blur + artifact metrics for every image.
 
     Returns a list of dicts, one per image, with all metric values.
     """
@@ -360,6 +371,16 @@ def evaluate_all(
     print("=" * 70)
 
     metrics_calculator = MetricsCalculator(device)
+
+    # Load pyiqa models for artifact score components (loaded once, reused)
+    import pyiqa
+
+    print("[Evaluation] Loading pyiqa models for artifact metrics...")
+    iqa_niqe = pyiqa.create_metric("niqe", device=device)
+    iqa_brisque = pyiqa.create_metric("brisque", device=device)
+    iqa_musiq = pyiqa.create_metric("musiq", device=device)
+    iqa_gmsd = pyiqa.create_metric("gmsd", device=device)
+    print("[Evaluation] pyiqa models loaded.")
     src_folder = data_path / "annotation_images"
 
     rows: List[Dict[str, Any]] = []
@@ -422,6 +443,43 @@ def evaluate_all(
             row["brenner"] = brenner_gradient(tgt_cv)
             row["cpbd"] = cpbd(tgt_cv)
 
+            # --- Artifact score component metrics ---
+            # Convert images to tensors for pyiqa [B, C, H, W] in [0, 1]
+            tgt_tensor = (
+                torch.from_numpy(np.array(tgt_img))
+                .permute(2, 0, 1)
+                .unsqueeze(0)
+                .float()
+                / 255.0
+            ).to(device)
+            src_tensor = (
+                torch.from_numpy(np.array(src_img))
+                .permute(2, 0, 1)
+                .unsqueeze(0)
+                .float()
+                / 255.0
+            ).to(device)
+
+            # No-reference metrics on edited image
+            row["niqe"] = float(iqa_niqe(tgt_tensor).item())
+            row["brisque"] = float(iqa_brisque(tgt_tensor).item())
+            row["musiq"] = float(iqa_musiq(tgt_tensor).item())
+
+            # LPIPS_bg: alias from the already-computed PIE-Bench metric
+            row["lpips_bg"] = row.get("lpips_unedit_part", float("nan"))
+
+            # GMSD_bg: GMSD on background (unedited) region
+            # Mask background pixels in both images (set edited region to match)
+            mask_tensor = (
+                torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float().to(device)
+            )
+            # Expand mask to 3 channels
+            mask_3ch_tensor = mask_tensor.expand_as(src_tensor)
+            # Replace edited region with source pixels so GMSD only measures bg
+            src_bg = src_tensor
+            tgt_bg = tgt_tensor * (1 - mask_3ch_tensor) + src_tensor * mask_3ch_tensor
+            row["gmsd_bg"] = float(iqa_gmsd(tgt_bg, src_bg).item())
+
             rows.append(row)
 
         except Exception as e:
@@ -430,6 +488,12 @@ def evaluate_all(
             continue
 
     print(f"\n[Evaluation] Computed metrics for {len(rows)}/{total} images")
+
+    # --- Compute aggregate artifact score across all rows ---
+    if rows:
+        print("[Evaluation] Computing aggregate artifact scores...")
+        rows = add_artifact_score_to_rows(rows, include_components=False)
+
     return rows
 
 
