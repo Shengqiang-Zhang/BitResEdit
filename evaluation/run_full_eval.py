@@ -735,6 +735,9 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
 # ===================================================================
 
 
+VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "isrr", "pmc_mpt"}
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Comprehensive PIE-Bench evaluation script",
@@ -744,8 +747,11 @@ def parse_args() -> argparse.Namespace:
         "--method",
         type=str,
         default="aredit",
-        choices=["aredit", "avsi_robust", "sfde", "csas", "dcre", "isrr", "pmc_mpt"],
-        help="Editing method (default: aredit)",
+        help=(
+            "Editing method(s), comma-separated for multiple "
+            "(e.g. 'sfde, csas'). "
+            f"Valid: {', '.join(sorted(VALID_METHODS))}. Default: aredit"
+        ),
     )
     parser.add_argument(
         "--gpus",
@@ -801,47 +807,29 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
-
-    # Parse GPU IDs
-    gpu_ids = [int(g.strip()) for g in args.gpus.split(",")]
-
-    # Resolve paths
-    data_path = Path(args.data_dir).resolve()
-    output_dir = Path(args.output_dir).resolve()
+def run_single_method(
+    method: str,
+    args: argparse.Namespace,
+    gpu_ids: List[int],
+    data_path: Path,
+    output_dir: Path,
+    annotation_file: Dict[str, Any],
+    items: Dict[str, Any],
+) -> None:
+    """Run the full pipeline (inference → eval → comparisons) for one method."""
     output_images_dir = output_dir / "annotation_images"
     comparisons_dir = output_dir / "comparisons"
 
+    print("\n" + "=" * 70)
+    print(f"Running method: {method.upper()}")
+    print(f"  Output: {output_dir}")
     print("=" * 70)
-    print(f"Comprehensive PIE-Bench Evaluation: {args.method.upper()}")
-    print(f"  GPUs:       {gpu_ids}")
-    print(f"  Data:       {data_path}")
-    print(f"  Output:     {output_dir}")
-    print(f"  Samples:    {args.num_samples or 'all'}")
-    print(f"  Seed:       {args.seed}")
-    print(f"  Skip infer: {args.skip_inference}")
-    print("=" * 70)
-
-    # Load annotations
-    mapping_path = data_path / "mapping_file.json"
-    if not mapping_path.exists():
-        print(f"ERROR: Mapping file not found: {mapping_path}")
-        sys.exit(1)
-
-    with open(mapping_path) as f:
-        annotation_file = json.load(f)
-    print(f"Loaded {len(annotation_file)} annotations")
-
-    # Sample examples
-    items = sample_examples(annotation_file, args.num_samples, args.seed, output_dir)
-    print(f"Working with {len(items)} examples")
 
     # ---- Phase 1: Inference ----
     if not args.skip_inference:
         output_images_dir.mkdir(parents=True, exist_ok=True)
         run_inference(
-            method=args.method,
+            method=method,
             gpu_ids=gpu_ids,
             items=items,
             data_path=data_path,
@@ -887,9 +875,82 @@ def main() -> None:
     else:
         print("\n[Comparisons] Skipped (--skip-comparisons)")
 
+
+def main() -> None:
+    args = parse_args()
+
+    # Parse methods (comma-separated)
+    methods = [m.strip() for m in args.method.split(",")]
+    invalid = [m for m in methods if m not in VALID_METHODS]
+    if invalid:
+        print(f"ERROR: Invalid method(s): {', '.join(invalid)}")
+        print(f"Valid methods: {', '.join(sorted(VALID_METHODS))}")
+        sys.exit(1)
+
+    # Parse GPU IDs
+    gpu_ids = [int(g.strip()) for g in args.gpus.split(",")]
+
+    # Resolve paths
+    data_path = Path(args.data_dir).resolve()
+    base_output_dir = Path(args.output_dir).resolve()
+
+    print("=" * 70)
+    print("Comprehensive PIE-Bench Evaluation")
+    print(f"  Methods:    {', '.join(methods)}")
+    print(f"  GPUs:       {gpu_ids}")
+    print(f"  Data:       {data_path}")
+    print(f"  Output:     {base_output_dir}")
+    print(f"  Samples:    {args.num_samples or 'all'}")
+    print(f"  Seed:       {args.seed}")
+    print(f"  Skip infer: {args.skip_inference}")
+    print("=" * 70)
+
+    # Load annotations
+    mapping_path = data_path / "mapping_file.json"
+    if not mapping_path.exists():
+        print(f"ERROR: Mapping file not found: {mapping_path}")
+        sys.exit(1)
+
+    with open(mapping_path) as f:
+        annotation_file = json.load(f)
+    print(f"Loaded {len(annotation_file)} annotations")
+
+    # Sample examples (shared across methods)
+    items = sample_examples(
+        annotation_file, args.num_samples, args.seed, base_output_dir
+    )
+    print(f"Working with {len(items)} examples")
+
+    # Run each method sequentially
+    for i, method in enumerate(methods, 1):
+        if len(methods) > 1:
+            print("\n" + "#" * 70)
+            print(f"# Method {i}/{len(methods)}: {method}")
+            print("#" * 70)
+            # Each method gets its own subdirectory
+            output_dir = base_output_dir / method
+        else:
+            output_dir = base_output_dir
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        run_single_method(
+            method=method,
+            args=args,
+            gpu_ids=gpu_ids,
+            data_path=data_path,
+            output_dir=output_dir,
+            annotation_file=annotation_file,
+            items=items,
+        )
+
     print("\n" + "=" * 70)
     print("Done!")
-    print(f"  Output directory: {output_dir}")
+    if len(methods) > 1:
+        for method in methods:
+            print(f"  {method}: {base_output_dir / method}")
+    else:
+        print(f"  Output directory: {base_output_dir}")
     print("=" * 70)
 
 
