@@ -13,11 +13,21 @@ uses three key components:
 
 from .aredit import AREdit
 from .cam_edit import CAMEdit
+from .csas import CSAS
+from .dcre import DCRE
+from .isrr import ISRR
+from .pmc_mpt import PMC_MPT
+from .sfde import SFDE
 from .utils import compute_tv_distance, load_image, save_image
 
 __all__ = [
     "AREdit",
     "CAMEdit",
+    "SFDE",
+    "CSAS",
+    "DCRE",
+    "ISRR",
+    "PMC_MPT",
     "load_image",
     "save_image",
     "compute_tv_distance",
