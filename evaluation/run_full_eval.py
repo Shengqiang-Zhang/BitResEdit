@@ -215,7 +215,7 @@ def worker_inference(
 
     # Lazy imports to avoid CUDA init in main process
     from AREdit.utils import get_scale_schedule_from_resolution, load_image, save_image
-    from evaluation.run_pie_bench import call_edit_image, create_editor, load_models
+    from evaluation.utils import call_edit_image, create_editor, load_models
 
     infinity, vae, text_encoder, text_tokenizer = load_models(cfg)
     editor = create_editor(method, infinity, vae, text_encoder, text_tokenizer, cfg)
@@ -261,7 +261,14 @@ def worker_inference(
 
             # Load GT mask if mask data exists
             gt_mask = None
-            if method in ("aredit", "sfde", "csas", "dcre", "isrr", "pmc_mpt") and cfg.edit.get("use_gt_mask", False):
+            if method in (
+                "aredit",
+                "sfde",
+                "csas",
+                "dcre",
+                "isrr",
+                "pmc_mpt",
+            ) and cfg.edit.get("use_gt_mask", False):
                 mask_rle = item.get("mask")
                 if mask_rle is not None:
                     edit_mask = mask_decode(mask_rle, image_shape=(img_h, img_w))

@@ -32,7 +32,7 @@ runtime:
   seed: 42
   bf16: true
   size: 512
-  pn: "1M"
+  pn: "0.25M"
   cache_dir: /dev/shm
 
 # AVSI-Robust specific constructor parameters (used when method=avsi_robust)
