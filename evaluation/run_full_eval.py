@@ -43,6 +43,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
+from tqdm import tqdm
 
 # ---------------------------------------------------------------------------
 # Ensure project root is importable
@@ -228,7 +229,10 @@ def worker_inference(
     failed = 0
     total_time = 0.0
 
-    for idx, (key, item) in enumerate(items):
+    pbar = tqdm(
+        items, desc=f"[Worker {worker_idx}]", unit="img", position=worker_idx - 1
+    )
+    for key, item in pbar:
         image_path = item["image_path"]
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
         editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
@@ -237,13 +241,11 @@ def worker_inference(
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
 
         if output_image_path.exists():
-            print(
-                f"[Worker {worker_idx}][{idx + 1}/{len(items)}] Skipping {key} (exists)"
-            )
+            pbar.set_postfix_str(f"skip {key}")
             skipped += 1
             continue
 
-        print(f"\n[Worker {worker_idx}][{idx + 1}/{len(items)}] Processing {key}")
+        pbar.set_postfix_str(f"{key}")
 
         try:
             src_image_path = data_path / "annotation_images" / image_path
@@ -729,8 +731,13 @@ def save_comparison_figures(
             )
         )
 
-    n_workers = min(mp.cpu_count(), len(tasks), 16)
-    print(f"[Comparisons] Generating {len(tasks)} figures with {n_workers} workers...")
+    n_workers = min(mp.cpu_count() // 3, len(tasks), 16)
+    print(
+        f"[Comparisons] Generating {len(tasks)} figures with"
+        f" {n_workers}/{mp.cpu_count()} workers..."
+    )
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
     with mp.Pool(n_workers) as pool:
         results = pool.map(_generate_one_figure, tasks)

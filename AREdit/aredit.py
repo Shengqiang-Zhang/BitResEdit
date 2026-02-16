@@ -1621,10 +1621,10 @@ class AREdit:
                 intermediates["generated_indices"].append(gen_indices)
                 intermediates["final_indices"].append(final_indices)
 
-                print(
-                    f"Scale {si}: image resolution = {pn[1] * 16}x{pn[2] * 16}, Change"
-                    f" ratio = {change_ratio * 100:.2f}%"
-                )
+                # print(
+                #     f"Scale {si}: image resolution = {pn[1] * 16}x{pn[2] * 16}, Change"
+                #     f" ratio = {change_ratio * 100:.2f}%"
+                # )
 
                 # Prepare next stage input
                 if si < len(scale_schedule) - 1:
