@@ -324,6 +324,12 @@ def worker_inference(
                     for si, eimg in enumerate(edit_scale_imgs):
                         tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
 
+                # Save change ratios as JSON
+                if intermediates is not None and "change_ratios" in intermediates:
+                    ratios_path = scale_dir / "change_ratios.json"
+                    with open(ratios_path, "w") as f:
+                        json.dump(intermediates["change_ratios"], f)
+
                 print(f"  Saved per-scale images to {scale_dir}")
             except Exception as scale_err:
                 print(f"  WARNING: Failed to save per-scale images: {scale_err}")
@@ -553,8 +559,8 @@ def create_comparison_figure(
     key: str,
     source_prompt: str,
     target_prompt: str,
-    scale_schedule: List[Tuple[int, int, int]],
     save_path: Path,
+    change_ratios: Optional[List[float]] = None,
     row_metrics: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Create and save a scale-by-scale comparison figure.
@@ -563,33 +569,31 @@ def create_comparison_figure(
     Source images are reconstructed from cache at each scale.
     Edited images are reconstructed from intermediates at each scale.
     """
-    n_scales = len(scale_schedule)
+    n_scales = len(src_scale_images)
     fig, axes = plt.subplots(n_scales, 2, figsize=(8, 3.5 * n_scales))
 
     # Handle single-scale edge case
     if n_scales == 1:
         axes = axes.reshape(1, 2)
 
-    for row, (_, sh, sw) in enumerate(scale_schedule):
-        ph, pw = sh * 16, sw * 16
+    for row in range(n_scales):
+        src_img = src_scale_images[row]
+        edit_img = edit_scale_images[row]
+        # Use actual pixel dimensions from the PIL image
+        sw, sh = src_img.size  # PIL returns (width, height)
 
-        axes[row, 0].imshow(src_scale_images[row])
-        axes[row, 0].set_title(f"Scale {row} ({ph}×{pw})", fontsize=9)
+        axes[row, 0].imshow(src_img)
+        axes[row, 0].set_title(f"Original — Scale {row} ({sh}×{sw})", fontsize=9)
         axes[row, 0].axis("off")
 
-        axes[row, 1].imshow(edit_scale_images[row])
-        axes[row, 1].set_title(f"Scale {row} ({ph}×{pw})", fontsize=9)
-        axes[row, 1].axis("off")
+        # Build edited title with optional change ratio
+        edit_title = f"Edited — Scale {row} ({sh}×{sw})"
+        if change_ratios is not None and row < len(change_ratios):
+            edit_title += f", change ratio = {change_ratios[row] * 100:.1f}%"
 
-    # Column headers
-    axes[0, 0].set_title(
-        f"Original — Scale 0 ({scale_schedule[0][1]*16}×{scale_schedule[0][2]*16})",
-        fontsize=9,
-    )
-    axes[0, 1].set_title(
-        f"Edited — Scale 0 ({scale_schedule[0][1]*16}×{scale_schedule[0][2]*16})",
-        fontsize=9,
-    )
+        axes[row, 1].imshow(edit_img)
+        axes[row, 1].set_title(edit_title, fontsize=9)
+        axes[row, 1].axis("off")
 
     # Title
     title_lines = [
@@ -619,6 +623,75 @@ def create_comparison_figure(
     plt.close(fig)
 
 
+def _generate_one_figure(args: Tuple) -> Optional[str]:
+    """Worker function to generate a single comparison figure.
+
+    Returns the key on success, or None on failure.
+    """
+    (
+        key,
+        image_path,
+        original_prompt,
+        editing_prompt,
+        output_images_dir_str,
+        comparisons_dir_str,
+        row_metrics,
+    ) = args
+
+    output_images_dir = Path(output_images_dir_str)
+    comparisons_dir = Path(comparisons_dir_str)
+
+    # Load per-scale images from saved directory
+    scale_dir = (
+        output_images_dir
+        / "scale_images"
+        / Path(image_path).parent
+        / Path(image_path).stem
+    )
+
+    # Auto-detect number of scales from saved files
+    src_scale_images = []
+    edit_scale_images = []
+    si = 0
+    while True:
+        src_scale_path = scale_dir / f"src_scale_{si}.png"
+        edit_scale_path = scale_dir / f"edit_scale_{si}.png"
+        if not src_scale_path.exists() or not edit_scale_path.exists():
+            break
+        src_scale_images.append(Image.open(src_scale_path).convert("RGB"))
+        edit_scale_images.append(Image.open(edit_scale_path).convert("RGB"))
+        si += 1
+
+    if si == 0:
+        raise RuntimeError(
+            f"Missing per-scale images for key {key} in {scale_dir}. "
+            "Please delete existing edited images and re-run inference "
+            "to generate per-scale reconstructions."
+        )
+
+    # Load change ratios if available
+    change_ratios = None
+    ratios_path = scale_dir / "change_ratios.json"
+    if ratios_path.exists():
+        with open(ratios_path) as f:
+            change_ratios = json.load(f)
+
+    # Mirror directory structure in comparisons
+    save_path = comparisons_dir / Path(image_path).with_suffix(".png")
+
+    create_comparison_figure(
+        src_scale_images=src_scale_images,
+        edit_scale_images=edit_scale_images,
+        key=key,
+        source_prompt=original_prompt,
+        target_prompt=editing_prompt,
+        save_path=save_path,
+        change_ratios=change_ratios,
+        row_metrics=row_metrics,
+    )
+    return key
+
+
 def save_comparison_figures(
     items: Dict[str, Any],
     data_path: Path,
@@ -627,72 +700,42 @@ def save_comparison_figures(
     metrics_rows: List[Dict[str, Any]],
     image_size: int = 512,
 ) -> None:
-    """Generate comparison figures using per-scale reconstructed images."""
-    from AREdit.utils import get_scale_schedule_from_resolution
-
+    """Generate comparison figures using per-scale reconstructed images (parallel)."""
     print("\n[Comparisons] Generating scale-by-scale comparison figures...")
 
     # Build lookup for metric rows
     metrics_by_key = {r["file_id"]: r for r in metrics_rows}
 
-    # Compute default scale schedule from image_size
-    scale_schedule = get_scale_schedule_from_resolution(image_size, image_size, pn="1M")
-    scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
-    n_scales = len(scale_schedule)
-
-    count = 0
-    skipped = 0
+    # Prepare tasks
+    tasks = []
     for key, item in items.items():
         image_path = item["image_path"]
         tgt_path = output_images_dir / image_path
-
         if not tgt_path.exists():
-            continue
-
-        # Load per-scale images from saved directory
-        scale_dir = (
-            output_images_dir
-            / "scale_images"
-            / Path(image_path).parent
-            / Path(image_path).stem
-        )
-
-        src_scale_images = []
-        edit_scale_images = []
-        missing = False
-        for si in range(n_scales):
-            src_scale_path = scale_dir / f"src_scale_{si}.png"
-            edit_scale_path = scale_dir / f"edit_scale_{si}.png"
-            if not src_scale_path.exists() or not edit_scale_path.exists():
-                missing = True
-                break
-            src_scale_images.append(Image.open(src_scale_path).convert("RGB"))
-            edit_scale_images.append(Image.open(edit_scale_path).convert("RGB"))
-
-        if missing:
-            skipped += 1
             continue
 
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
         editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
 
-        # Mirror directory structure in comparisons
-        save_path = comparisons_dir / Path(image_path).with_suffix(".png")
-
-        create_comparison_figure(
-            src_scale_images=src_scale_images,
-            edit_scale_images=edit_scale_images,
-            key=key,
-            source_prompt=original_prompt,
-            target_prompt=editing_prompt,
-            scale_schedule=scale_schedule,
-            save_path=save_path,
-            row_metrics=metrics_by_key.get(key),
+        tasks.append(
+            (
+                key,
+                image_path,
+                original_prompt,
+                editing_prompt,
+                str(output_images_dir),
+                str(comparisons_dir),
+                metrics_by_key.get(key),
+            )
         )
-        count += 1
 
-    if skipped:
-        print(f"[Comparisons] Skipped {skipped} examples (missing per-scale images)")
+    n_workers = min(mp.cpu_count(), len(tasks), 16)
+    print(f"[Comparisons] Generating {len(tasks)} figures with {n_workers} workers...")
+
+    with mp.Pool(n_workers) as pool:
+        results = pool.map(_generate_one_figure, tasks)
+
+    count = sum(1 for r in results if r is not None)
     print(f"[Comparisons] Saved {count} comparison figures to {comparisons_dir}")
 
 
