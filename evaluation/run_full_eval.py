@@ -332,6 +332,12 @@ def worker_inference(
                     with open(ratios_path, "w") as f:
                         json.dump(intermediates["change_ratios"], f)
 
+                # Save scale info as JSON (resolution, method-specific metadata)
+                if intermediates is not None and "scale_info" in intermediates:
+                    info_path = scale_dir / "scale_info.json"
+                    with open(info_path, "w") as f:
+                        json.dump(intermediates["scale_info"], f)
+
                 print(f"  Saved per-scale images to {scale_dir}")
             except Exception as scale_err:
                 print(f"  WARNING: Failed to save per-scale images: {scale_err}")
@@ -437,9 +443,9 @@ def evaluate_all(
     src_folder = data_path / "annotation_images"
 
     rows: List[Dict[str, Any]] = []
-    total = len(items)
 
-    for idx, (key, item) in enumerate(items.items()):
+    pbar = tqdm(items.items(), desc="[Evaluation]", unit="img")
+    for key, item in pbar:
         image_path = item["image_path"]
         category = item["editing_type_id"]
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
@@ -449,10 +455,10 @@ def evaluate_all(
         tgt_path = output_images_dir / image_path
 
         if not tgt_path.exists():
-            print(f"[{idx + 1}/{total}] Missing: {key}")
+            pbar.set_postfix_str(f"missing {key}")
             continue
 
-        print(f"[{idx + 1}/{total}] Evaluating: {key} (cat {category})")
+        pbar.set_postfix_str(f"{key} (cat {category})")
 
         try:
             src_img = Image.open(src_path)
@@ -540,7 +546,7 @@ def evaluate_all(
             traceback.print_exc()
             continue
 
-    print(f"\n[Evaluation] Computed metrics for {len(rows)}/{total} images")
+    print(f"\n[Evaluation] Computed metrics for {len(rows)}/{len(items)} images")
 
     # --- Compute aggregate artifact score across all rows ---
     if rows:
@@ -564,6 +570,7 @@ def create_comparison_figure(
     save_path: Path,
     change_ratios: Optional[List[float]] = None,
     row_metrics: Optional[Dict[str, Any]] = None,
+    scale_info: Optional[List[dict]] = None,
 ) -> None:
     """Create and save a scale-by-scale comparison figure.
 
@@ -584,14 +591,37 @@ def create_comparison_figure(
         # Use actual pixel dimensions from the PIL image
         sw, sh = src_img.size  # PIL returns (width, height)
 
+        # Build resolution string from scale_info if available, else from image
+        if scale_info is not None and row < len(scale_info):
+            res_str = scale_info[row].get("resolution", f"{sh}×{sw}")
+        else:
+            res_str = f"{sh}×{sw}"
+
         axes[row, 0].imshow(src_img)
-        axes[row, 0].set_title(f"Original — Scale {row} ({sh}×{sw})", fontsize=9)
+        axes[row, 0].set_title(f"Original — Scale {row} ({res_str})", fontsize=9)
         axes[row, 0].axis("off")
 
-        # Build edited title with optional change ratio
-        edit_title = f"Edited — Scale {row} ({sh}×{sw})"
+        # Build edited title with change ratio and method-specific info
+        edit_title = f"Edited — Scale {row} ({res_str})"
         if change_ratios is not None and row < len(change_ratios):
-            edit_title += f", change ratio = {change_ratios[row] * 100:.1f}%"
+            edit_title += f", Δ={change_ratios[row] * 100:.1f}%"
+
+        # Append method-specific extras from scale_info
+        if scale_info is not None and row < len(scale_info):
+            info = scale_info[row]
+            extras = []
+            if "band" in info:
+                extras.append(f"band={info['band']}")
+            if "gate_mean" in info:
+                extras.append(f"gate={info['gate_mean'] * 100:.1f}%")
+            if "tag" in info:
+                extras.append(info["tag"])
+            if "consensus_edit_ratio" in info:
+                extras.append(f"consensus Δ={info['consensus_edit_ratio'] * 100:.1f}%")
+            if "avg_consensus" in info:
+                extras.append(f"avg_cons={info['avg_consensus']:.3f}")
+            if extras:
+                edit_title += f" [{', '.join(extras)}]"
 
         axes[row, 1].imshow(edit_img)
         axes[row, 1].set_title(edit_title, fontsize=9)
@@ -678,6 +708,13 @@ def _generate_one_figure(args: Tuple) -> Optional[str]:
         with open(ratios_path) as f:
             change_ratios = json.load(f)
 
+    # Load scale info if available
+    scale_info = None
+    info_path = scale_dir / "scale_info.json"
+    if info_path.exists():
+        with open(info_path) as f:
+            scale_info = json.load(f)
+
     # Mirror directory structure in comparisons
     save_path = comparisons_dir / Path(image_path).with_suffix(".png")
 
@@ -690,6 +727,7 @@ def _generate_one_figure(args: Tuple) -> Optional[str]:
         save_path=save_path,
         change_ratios=change_ratios,
         row_metrics=row_metrics,
+        scale_info=scale_info,
     )
     return key
 
