@@ -208,7 +208,8 @@ def call_edit_image(
     cfg: DictConfig,
     scale_schedule: list,
     gt_mask: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    return_intermediates: bool = False,
+):
     """Call the edit_image method with method-specific parameters.
 
     Args:
@@ -220,9 +221,10 @@ def call_edit_image(
         cfg: The Hydra configuration
         scale_schedule: The scale schedule for generation
         gt_mask: Optional ground-truth mask tensor [H, W] for AREdit (1=edit, 0=preserve)
+        return_intermediates: If True, return (edited_image, intermediates_dict)
 
     Returns:
-        The edited image tensor
+        The edited image tensor, or (edited_image, intermediates) if return_intermediates
     """
     edit_cfg = cfg.edit
 
@@ -241,6 +243,7 @@ def call_edit_image(
             seed=cfg.runtime.seed,
             scale_schedule=scale_schedule,
             gt_mask=gt_mask,
+            return_intermediates=return_intermediates,
         )
     elif method == "avsi_robust":
         return editor.edit_image(
@@ -277,6 +280,7 @@ def call_edit_image(
             seed=cfg.runtime.seed,
             scale_schedule=scale_schedule,
             gt_mask=gt_mask,
+            return_intermediates=return_intermediates,
         )
     else:
         raise ValueError(f"Unknown editing method: {method}")

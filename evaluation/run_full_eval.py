@@ -274,7 +274,7 @@ def worker_inference(
                     edit_mask = mask_decode(mask_rle, image_shape=(img_h, img_w))
                     gt_mask = torch.from_numpy(edit_mask).float().to(cfg.runtime.device)
 
-            edited_image = call_edit_image(
+            result = call_edit_image(
                 editor=editor,
                 method=method,
                 image=image,
@@ -283,12 +283,50 @@ def worker_inference(
                 cfg=cfg,
                 scale_schedule=scale_schedule,
                 gt_mask=gt_mask,
+                return_intermediates=True,
             )
+            if isinstance(result, tuple):
+                edited_image, intermediates = result
+            else:
+                edited_image, intermediates = result, None
             edit_time = time.time() - start_time
             total_time += edit_time
 
             save_image(edited_image, str(output_image_path))
             processed += 1
+
+            # Save per-scale reconstructed images
+            try:
+                from torchvision.utils import save_image as tv_save_image
+
+                # Use the image_path stem as key dir (mirror dir structure)
+                scale_dir = (
+                    output_path
+                    / "scale_images"
+                    / Path(image_path).parent
+                    / Path(image_path).stem
+                )
+                scale_dir.mkdir(parents=True, exist_ok=True)
+
+                # Source per-scale images from cache
+                if hasattr(editor, "cache") and editor.cache is not None:
+                    _, src_scale_imgs = editor.reconstruct_from_source_cache(
+                        editor.cache
+                    )
+                    for si, simg in enumerate(src_scale_imgs):
+                        tv_save_image(simg, str(scale_dir / f"src_scale_{si}.png"))
+
+                # Edited per-scale images from intermediates
+                if intermediates is not None and "final_indices" in intermediates:
+                    edit_scale_imgs = editor.check_edited_images(
+                        intermediates, scale_schedule
+                    )
+                    for si, eimg in enumerate(edit_scale_imgs):
+                        tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
+
+                print(f"  Saved per-scale images to {scale_dir}")
+            except Exception as scale_err:
+                print(f"  WARNING: Failed to save per-scale images: {scale_err}")
 
             print(f"  Saved to {output_image_path} ({edit_time:.2f}s)")
 
@@ -510,8 +548,8 @@ def evaluate_all(
 
 
 def create_comparison_figure(
-    src_path: Path,
-    tgt_path: Path,
+    src_scale_images: List[Image.Image],
+    edit_scale_images: List[Image.Image],
     key: str,
     source_prompt: str,
     target_prompt: str,
@@ -521,34 +559,37 @@ def create_comparison_figure(
 ) -> None:
     """Create and save a scale-by-scale comparison figure.
 
-    Row 1: original image resized to each scale
-    Row 2: edited image resized to each scale
+    Layout: N rows (one per scale) × 2 columns (original | edited).
+    Source images are reconstructed from cache at each scale.
+    Edited images are reconstructed from intermediates at each scale.
     """
-    src_img = Image.open(src_path).convert("RGB")
-    tgt_img = Image.open(tgt_path).convert("RGB")
-
     n_scales = len(scale_schedule)
-    fig, axes = plt.subplots(2, n_scales, figsize=(3 * n_scales, 7))
+    fig, axes = plt.subplots(n_scales, 2, figsize=(8, 3.5 * n_scales))
 
     # Handle single-scale edge case
     if n_scales == 1:
-        axes = axes.reshape(2, 1)
+        axes = axes.reshape(1, 2)
 
-    for col, (_, sh, sw) in enumerate(scale_schedule):
-        # Pixel resolution (tokens * 16)
+    for row, (_, sh, sw) in enumerate(scale_schedule):
         ph, pw = sh * 16, sw * 16
-        src_resized = src_img.resize((pw, ph), Image.Resampling.LANCZOS)
-        tgt_resized = tgt_img.resize((pw, ph), Image.Resampling.LANCZOS)
 
-        axes[0, col].imshow(src_resized)
-        axes[0, col].set_title(f"Scale {col}\n{ph}×{pw}", fontsize=8)
-        axes[0, col].axis("off")
+        axes[row, 0].imshow(src_scale_images[row])
+        axes[row, 0].set_title(f"Scale {row} ({ph}×{pw})", fontsize=9)
+        axes[row, 0].axis("off")
 
-        axes[1, col].imshow(tgt_resized)
-        axes[1, col].axis("off")
+        axes[row, 1].imshow(edit_scale_images[row])
+        axes[row, 1].set_title(f"Scale {row} ({ph}×{pw})", fontsize=9)
+        axes[row, 1].axis("off")
 
-    axes[0, 0].set_ylabel("Original", fontsize=10, rotation=90, labelpad=15)
-    axes[1, 0].set_ylabel("Edited", fontsize=10, rotation=90, labelpad=15)
+    # Column headers
+    axes[0, 0].set_title(
+        f"Original — Scale 0 ({scale_schedule[0][1]*16}×{scale_schedule[0][2]*16})",
+        fontsize=9,
+    )
+    axes[0, 1].set_title(
+        f"Edited — Scale 0 ({scale_schedule[0][1]*16}×{scale_schedule[0][2]*16})",
+        fontsize=9,
+    )
 
     # Title
     title_lines = [
@@ -571,7 +612,7 @@ def create_comparison_figure(
             title_lines.append(" | ".join(metric_strs))
 
     fig.suptitle("\n".join(title_lines), fontsize=8, y=0.99, va="top")
-    fig.tight_layout(rect=[0, 0, 1, 0.88])
+    fig.tight_layout(rect=[0, 0, 1, 0.92])
 
     save_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
@@ -586,7 +627,7 @@ def save_comparison_figures(
     metrics_rows: List[Dict[str, Any]],
     image_size: int = 512,
 ) -> None:
-    """Generate comparison figures for all evaluated examples."""
+    """Generate comparison figures using per-scale reconstructed images."""
     from AREdit.utils import get_scale_schedule_from_resolution
 
     print("\n[Comparisons] Generating scale-by-scale comparison figures...")
@@ -597,14 +638,39 @@ def save_comparison_figures(
     # Compute default scale schedule from image_size
     scale_schedule = get_scale_schedule_from_resolution(image_size, image_size, pn="1M")
     scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
+    n_scales = len(scale_schedule)
 
     count = 0
+    skipped = 0
     for key, item in items.items():
         image_path = item["image_path"]
-        src_path = data_path / "annotation_images" / image_path
         tgt_path = output_images_dir / image_path
 
         if not tgt_path.exists():
+            continue
+
+        # Load per-scale images from saved directory
+        scale_dir = (
+            output_images_dir
+            / "scale_images"
+            / Path(image_path).parent
+            / Path(image_path).stem
+        )
+
+        src_scale_images = []
+        edit_scale_images = []
+        missing = False
+        for si in range(n_scales):
+            src_scale_path = scale_dir / f"src_scale_{si}.png"
+            edit_scale_path = scale_dir / f"edit_scale_{si}.png"
+            if not src_scale_path.exists() or not edit_scale_path.exists():
+                missing = True
+                break
+            src_scale_images.append(Image.open(src_scale_path).convert("RGB"))
+            edit_scale_images.append(Image.open(edit_scale_path).convert("RGB"))
+
+        if missing:
+            skipped += 1
             continue
 
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
@@ -614,8 +680,8 @@ def save_comparison_figures(
         save_path = comparisons_dir / Path(image_path).with_suffix(".png")
 
         create_comparison_figure(
-            src_path=src_path,
-            tgt_path=tgt_path,
+            src_scale_images=src_scale_images,
+            edit_scale_images=edit_scale_images,
             key=key,
             source_prompt=original_prompt,
             target_prompt=editing_prompt,
@@ -625,6 +691,8 @@ def save_comparison_figures(
         )
         count += 1
 
+    if skipped:
+        print(f"[Comparisons] Skipped {skipped} examples (missing per-scale images)")
     print(f"[Comparisons] Saved {count} comparison figures to {comparisons_dir}")
 
 
