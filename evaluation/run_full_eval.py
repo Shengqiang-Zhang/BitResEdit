@@ -835,10 +835,20 @@ def save_results(
     csv_path = output_dir / "metrics.csv"
     if rows:
         fieldnames = ["file_id", "category"] + ALL_METRICS
+        # Round metric values to 4 decimal places
+        rounded_rows = []
+        for row in rows:
+            rounded_row = {}
+            for k, v in row.items():
+                if k in ALL_METRICS and isinstance(v, (int, float)):
+                    rounded_row[k] = round(v, 4)
+                else:
+                    rounded_row[k] = v
+            rounded_rows.append(rounded_row)
         with open(csv_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows(rounded_rows)
         print(f"[Results] Per-image metrics saved to {csv_path}")
 
     # Summary JSON
