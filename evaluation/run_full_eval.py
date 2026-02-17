@@ -338,11 +338,11 @@ def worker_inference(
                     with open(info_path, "w") as f:
                         json.dump(intermediates["scale_info"], f)
 
-                print(f"  Saved per-scale images to {scale_dir}")
+                # print(f"  Saved per-scale images to {scale_dir}")
             except Exception as scale_err:
                 print(f"  WARNING: Failed to save per-scale images: {scale_err}")
 
-            print(f"  Saved to {output_image_path} ({edit_time:.2f}s)")
+            # print(f"  Saved to {output_image_path} ({edit_time:.2f}s)")
 
         except Exception as e:
             print(f"  ERROR: {e}")
