@@ -636,10 +636,9 @@ def create_comparison_figure(
     if row_metrics:
         metric_strs = []
         for m in [
-            "structure_distance",
-            "psnr_unedit_part",
             "clip_similarity_target_image",
-            "vol",
+            "clip_similarity_target_image_edit_part",
+            "artifact_score",
         ]:
             v = row_metrics.get(m)
             if v is not None and v != "nan":
