@@ -604,6 +604,13 @@ def evaluate_all(
     print("Evaluating edited images...")
     print("=" * 70)
 
+    if not gpu_ids:
+        raise ValueError("gpu_ids must contain at least one GPU ID")
+
+    if not items:
+        print("[Evaluation] No items to evaluate.")
+        return []
+
     items_list = list(items.items())
     num_gpus = len(gpu_ids)
     chunk_size = (len(items_list) + num_gpus - 1) // num_gpus
@@ -632,7 +639,7 @@ def evaluate_all(
     else:
         print(
             f"\n[Evaluation] Distributing {len(items_list)} images across"
-            f" {num_gpus} GPUs: {gpu_ids}"
+            f" {len(worker_args)} GPUs: {gpu_ids}"
         )
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=len(worker_args)) as pool:
