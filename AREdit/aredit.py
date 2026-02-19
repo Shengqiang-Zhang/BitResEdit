@@ -1328,7 +1328,7 @@ class AREdit:
             # Transform to (1, h, w) format expected by rope2d_freqs_grid
             scale_schedule = [(1, h, w) for _, h, w in raw_schedule]
 
-        print("scale_schedule", scale_schedule)
+        # print("scale_schedule", scale_schedule)
 
         # Get VAE scale schedule
         if self.model.apply_spatial_patchify:
