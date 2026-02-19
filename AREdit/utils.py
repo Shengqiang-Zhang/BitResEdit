@@ -583,9 +583,15 @@ def display_pre_reassemble_comparison(
         axes[scale_idx, 0].set_title(f"{scale_label} - Pre-Reassemble")
         axes[scale_idx, 0].axis("off")
 
-        # Plot reassembled
+        # Plot reassembled (with difference ratio from pre-reassemble)
+        change_ratios = intermediates.get("change_ratios", [])
+        if scale_idx < len(change_ratios):
+            diff_ratio = 1 - change_ratios[scale_idx]
+            reass_title = f"{scale_label} - Reassembled (diff: {diff_ratio:.2%})"
+        else:
+            reass_title = f"{scale_label} - Reassembled"
         axes[scale_idx, 1].imshow(reass_np)
-        axes[scale_idx, 1].set_title(f"{scale_label} - Reassembled")
+        axes[scale_idx, 1].set_title(reass_title)
         axes[scale_idx, 1].axis("off")
 
     plt.tight_layout()
