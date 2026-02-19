@@ -22,6 +22,11 @@ Usage:
     # AVSI Robust method
     python evaluation/run_full_eval.py --method avsi_robust --gpus 6,7 \
         --output-dir test_outputs/avsi_eval --num-samples 50
+
+    # Override edit config parameters (e.g. gamma for AREdit)
+    python evaluation/run_full_eval.py --method aredit --gpus 7 \
+        --output-dir test_outputs/aredit_gamma6 \
+        --edit-override gamma=6 threshold=0.3
 """
 
 from __future__ import annotations
@@ -174,8 +179,19 @@ def sample_examples(
 # ===================================================================
 
 
-def _build_hydra_cfg(method: str, device: str = "cuda:0") -> Any:
-    """Build an OmegaConf config that mirrors the Hydra YAML defaults."""
+def _build_hydra_cfg(
+    method: str,
+    device: str = "cuda:0",
+    edit_overrides: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Build an OmegaConf config that mirrors the Hydra YAML defaults.
+
+    Args:
+        method: Editing method name.
+        device: Device string (e.g. "cuda:0").
+        edit_overrides: Optional dict of ``cfg.edit`` overrides,
+            e.g. ``{"gamma": 6, "threshold": 0.3}``.
+    """
     from omegaconf import OmegaConf
 
     # Load the three default YAML files
@@ -192,6 +208,12 @@ def _build_hydra_cfg(method: str, device: str = "cuda:0") -> Any:
     cfg.runtime.device = device
     # Disable wandb entirely
     cfg.logging.mode = "disabled"
+
+    # Apply CLI edit overrides
+    if edit_overrides:
+        for key, value in edit_overrides.items():
+            OmegaConf.update(cfg, f"edit.{key}", value)
+
     return cfg
 
 
@@ -203,13 +225,14 @@ def worker_inference(
     output_path_str: str,
     worker_idx: int,
     total_workers: int,
+    edit_overrides: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, int, int, float]:
     """Run editing on a single GPU for a chunk of items."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
     from omegaconf import OmegaConf
 
-    cfg = _build_hydra_cfg(method, device="cuda:0")
+    cfg = _build_hydra_cfg(method, device="cuda:0", edit_overrides=edit_overrides)
 
     print(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
     print(f"[Worker {worker_idx}/{total_workers}] Processing {len(items)} images")
@@ -363,6 +386,7 @@ def run_inference(
     items: Dict[str, Any],
     data_path: Path,
     output_images_dir: Path,
+    edit_overrides: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Dispatch inference across GPUs."""
     items_list = list(items.items())
@@ -384,6 +408,7 @@ def run_inference(
                     str(output_images_dir),
                     i + 1,
                     num_gpus,
+                    edit_overrides,
                 )
             )
 
@@ -969,6 +994,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Device for evaluation (default: cuda on first listed GPU)",
     )
+    parser.add_argument(
+        "--edit-override",
+        nargs="+",
+        metavar="KEY=VALUE",
+        default=None,
+        help=(
+            "Override edit config parameters as key=value pairs. "
+            "Example: --edit-override gamma=6 threshold=0.3 cfg=4.0"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -999,6 +1034,7 @@ def run_single_method(
             items=items,
             data_path=data_path,
             output_images_dir=output_images_dir,
+            edit_overrides=getattr(args, "_edit_overrides_dict", None),
         )
     else:
         print("\n[Inference] Skipped (--skip-inference)")
@@ -1041,8 +1077,48 @@ def run_single_method(
         print("\n[Comparisons] Skipped (--skip-comparisons)")
 
 
+def _parse_edit_overrides(
+    raw_overrides: Optional[List[str]],
+) -> Optional[Dict[str, Any]]:
+    """Parse ``key=value`` override strings into a typed dict.
+
+    Values are auto-cast: int → float → bool → str.
+    """
+    if not raw_overrides:
+        return None
+
+    overrides: Dict[str, Any] = {}
+    for item in raw_overrides:
+        if "=" not in item:
+            print(f"WARNING: Ignoring invalid override (no '='): {item!r}")
+            continue
+        key, value_str = item.split("=", 1)
+        key = key.strip()
+        value_str = value_str.strip()
+
+        # Auto-cast value
+        if value_str.lower() in ("true", "false"):
+            overrides[key] = value_str.lower() == "true"
+        elif value_str.lower() == "null" or value_str.lower() == "none":
+            overrides[key] = None
+        else:
+            try:
+                overrides[key] = int(value_str)
+            except ValueError:
+                try:
+                    overrides[key] = float(value_str)
+                except ValueError:
+                    overrides[key] = value_str
+
+    return overrides if overrides else None
+
+
 def main() -> None:
     args = parse_args()
+
+    # Parse edit overrides from CLI
+    edit_overrides = _parse_edit_overrides(args.edit_override)
+    args._edit_overrides_dict = edit_overrides  # noqa: SLF001
 
     # Parse methods (comma-separated)
     methods = [m.strip() for m in args.method.split(",")]
@@ -1068,6 +1144,8 @@ def main() -> None:
     print(f"  Samples:    {args.num_samples or 'all'}")
     print(f"  Seed:       {args.seed}")
     print(f"  Skip infer: {args.skip_inference}")
+    if edit_overrides:
+        print(f"  Edit overrides: {edit_overrides}")
     print("=" * 70)
 
     # Load annotations
