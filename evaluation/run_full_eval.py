@@ -441,37 +441,48 @@ def run_inference(
 # ===================================================================
 
 
-def evaluate_all(
-    items: Dict[str, Any],
-    data_path: Path,
-    output_images_dir: Path,
-    device: str,
-    image_size: int = 512,
+def worker_evaluate(
+    gpu_id: int,
+    items_chunk: List[Tuple[str, Dict[str, Any]]],
+    data_path_str: str,
+    output_images_dir_str: str,
+    image_size: int,
+    worker_idx: int,
+    total_workers: int,
 ) -> List[Dict[str, Any]]:
-    """Compute PIE-Bench + blur + artifact metrics for every image.
+    """Evaluate a chunk of items on a single GPU.
 
-    Returns a list of dicts, one per image, with all metric values.
+    Returns a list of metric dicts, one per successfully evaluated image.
     """
-    print("\n" + "=" * 70)
-    print("Evaluating edited images...")
-    print("=" * 70)
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    data_path = Path(data_path_str)
+    output_images_dir = Path(output_images_dir_str)
+    src_folder = data_path / "annotation_images"
+
+    tag = f"[Eval W{worker_idx}/{total_workers}]"
+    print(f"\n{tag} Starting on GPU {gpu_id}, {len(items_chunk)} images")
 
     metrics_calculator = MetricsCalculator(device)
 
-    # Load pyiqa models for artifact score components (loaded once, reused)
     import pyiqa
 
-    print("[Evaluation] Loading pyiqa models for artifact metrics...")
+    print(f"{tag} Loading pyiqa models...")
     iqa_niqe = pyiqa.create_metric("niqe", device=device)
     iqa_brisque = pyiqa.create_metric("brisque", device=device)
     iqa_musiq = pyiqa.create_metric("musiq", device=device)
     iqa_gmsd = pyiqa.create_metric("gmsd", device=device)
-    print("[Evaluation] pyiqa models loaded.")
-    src_folder = data_path / "annotation_images"
+    print(f"{tag} pyiqa models loaded.")
 
     rows: List[Dict[str, Any]] = []
 
-    pbar = tqdm(items.items(), desc="[Evaluation]", unit="img")
+    pbar = tqdm(
+        items_chunk,
+        desc=tag,
+        unit="img",
+        position=worker_idx - 1 if total_workers > 1 else 0,
+    )
     for key, item in pbar:
         image_path = item["image_path"]
         category = item["editing_type_id"]
@@ -569,9 +580,66 @@ def evaluate_all(
             rows.append(row)
 
         except Exception as e:
-            print(f"  ERROR: {e}")
+            print(f"  {tag} ERROR on {key}: {e}")
             traceback.print_exc()
             continue
+
+    print(f"\n{tag} Computed metrics for {len(rows)}/{len(items_chunk)} images")
+    return rows
+
+
+def evaluate_all(
+    items: Dict[str, Any],
+    data_path: Path,
+    output_images_dir: Path,
+    gpu_ids: List[int],
+    image_size: int = 512,
+) -> List[Dict[str, Any]]:
+    """Compute PIE-Bench + blur + artifact metrics for every image.
+
+    Dispatches evaluation across *gpu_ids* in parallel (one worker per GPU).
+    Returns a list of dicts, one per image, with all metric values.
+    """
+    print("\n" + "=" * 70)
+    print("Evaluating edited images...")
+    print("=" * 70)
+
+    items_list = list(items.items())
+    num_gpus = len(gpu_ids)
+    chunk_size = (len(items_list) + num_gpus - 1) // num_gpus
+
+    worker_args = []
+    for i, gpu_id in enumerate(gpu_ids):
+        start = i * chunk_size
+        end = min((i + 1) * chunk_size, len(items_list))
+        chunk = items_list[start:end]
+        if chunk:
+            worker_args.append(
+                (
+                    gpu_id,
+                    chunk,
+                    str(data_path),
+                    str(output_images_dir),
+                    image_size,
+                    i + 1,
+                    num_gpus,
+                )
+            )
+
+    if len(worker_args) == 1:
+        # Single-GPU: run directly (easier debugging)
+        rows = worker_evaluate(*worker_args[0])
+    else:
+        print(
+            f"\n[Evaluation] Distributing {len(items_list)} images across"
+            f" {num_gpus} GPUs: {gpu_ids}"
+        )
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(processes=len(worker_args)) as pool:
+            results = pool.starmap(worker_evaluate, worker_args)
+        rows = []
+        for r in results:
+            rows.extend(r)
 
     print(f"\n[Evaluation] Computed metrics for {len(rows)}/{len(items)} images")
 
@@ -1044,17 +1112,18 @@ def run_single_method(
     # ---- Phase 2: Evaluation ----
     metrics_rows: List[Dict[str, Any]] = []
     if not args.skip_eval:
-        eval_device = args.eval_device
-        if eval_device is None:
-            # Default: remap the first listed GPU to cuda:0 via CUDA_VISIBLE_DEVICES
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_ids[0])
-            eval_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        # If --eval-device is set, use only that single device
+        if args.eval_device is not None:
+            eval_gpu_ids = gpu_ids[:1]  # fallback; single-GPU mode
+            os.environ["CUDA_VISIBLE_DEVICES"] = args.eval_device.replace("cuda:", "")
+        else:
+            eval_gpu_ids = gpu_ids
 
         metrics_rows = evaluate_all(
             items=items,
             data_path=data_path,
             output_images_dir=output_images_dir,
-            device=eval_device,
+            gpu_ids=eval_gpu_ids,
         )
 
         if metrics_rows:
