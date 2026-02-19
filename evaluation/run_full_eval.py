@@ -189,8 +189,9 @@ def _build_hydra_cfg(
     Args:
         method: Editing method name.
         device: Device string (e.g. "cuda:0").
-        edit_overrides: Optional dict of ``cfg.edit`` overrides,
-            e.g. ``{"gamma": 6, "threshold": 0.3}``.
+        edit_overrides: Optional dict of ``cfg.edit`` overrides.
+            Values are raw strings; they are cast to match the existing
+            config field type (or auto-cast for new keys).
     """
     from omegaconf import OmegaConf
 
@@ -209,10 +210,11 @@ def _build_hydra_cfg(
     # Disable wandb entirely
     cfg.logging.mode = "disabled"
 
-    # Apply CLI edit overrides
+    # Apply CLI edit overrides with type-aware casting
     if edit_overrides:
-        for key, value in edit_overrides.items():
-            OmegaConf.update(cfg, f"edit.{key}", value)
+        for key, value_str in edit_overrides.items():
+            typed_value = _cast_override_value(cfg.edit, key, value_str)
+            OmegaConf.update(cfg, f"edit.{key}", typed_value)
 
     return cfg
 
@@ -1077,17 +1079,74 @@ def run_single_method(
         print("\n[Comparisons] Skipped (--skip-comparisons)")
 
 
+def _cast_override_value(edit_cfg: Any, key: str, value_str: str) -> Any:
+    """Cast a raw string override to match the existing config field type.
+
+    If *key* already exists in *edit_cfg*, the value is cast to the same
+    type (``str``, ``int``, ``float``, ``bool``, or ``NoneType``).  For
+    unknown keys the value is auto-cast with the int → float → str
+    heuristic.
+    """
+    from omegaconf import OmegaConf
+
+    low = value_str.lower()
+
+    # Handle null / None regardless of target type
+    if low in ("null", "none"):
+        return None
+
+    # If the key exists in the config, cast to the same type
+    if OmegaConf.is_dict(edit_cfg) and key in edit_cfg:
+        existing = OmegaConf.select(edit_cfg, key)
+        if isinstance(existing, bool):
+            return low in ("1", "true", "yes")
+        if isinstance(existing, int):
+            try:
+                return int(value_str)
+            except ValueError:
+                raise ValueError(
+                    f"Cannot cast edit override {key}={value_str!r} to int "
+                    f"(existing default is {existing!r})"
+                ) from None
+        if isinstance(existing, float):
+            try:
+                return float(value_str)
+            except ValueError:
+                raise ValueError(
+                    f"Cannot cast edit override {key}={value_str!r} to float "
+                    f"(existing default is {existing!r})"
+                ) from None
+        if isinstance(existing, str):
+            # Keep as-is; never auto-cast strings
+            return value_str
+        # existing is None – fall through to auto-cast
+
+    # Auto-cast for unknown keys (or keys whose default is None)
+    if low in ("true", "false"):
+        return low == "true"
+    try:
+        return int(value_str)
+    except ValueError:
+        pass
+    try:
+        return float(value_str)
+    except ValueError:
+        pass
+    return value_str
+
+
 def _parse_edit_overrides(
     raw_overrides: Optional[List[str]],
-) -> Optional[Dict[str, Any]]:
-    """Parse ``key=value`` override strings into a typed dict.
+) -> Optional[Dict[str, str]]:
+    """Parse ``key=value`` override strings into a dict of raw strings.
 
-    Values are auto-cast: int → float → bool → str.
+    Type casting is deferred to :func:`_cast_override_value` so that the
+    existing config field type can be respected.
     """
     if not raw_overrides:
         return None
 
-    overrides: Dict[str, Any] = {}
+    overrides: Dict[str, str] = {}
     for item in raw_overrides:
         if "=" not in item:
             print(f"WARNING: Ignoring invalid override (no '='): {item!r}")
@@ -1096,19 +1155,11 @@ def _parse_edit_overrides(
         key = key.strip()
         value_str = value_str.strip()
 
-        # Auto-cast value
-        if value_str.lower() in ("true", "false"):
-            overrides[key] = value_str.lower() == "true"
-        elif value_str.lower() == "null" or value_str.lower() == "none":
-            overrides[key] = None
-        else:
-            try:
-                overrides[key] = int(value_str)
-            except ValueError:
-                try:
-                    overrides[key] = float(value_str)
-                except ValueError:
-                    overrides[key] = value_str
+        if not key:
+            print(f"WARNING: Ignoring override with empty key: {item!r}")
+            continue
+
+        overrides[key] = value_str
 
     return overrides if overrides else None
 
