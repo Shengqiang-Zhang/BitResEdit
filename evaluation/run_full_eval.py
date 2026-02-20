@@ -729,13 +729,22 @@ def create_comparison_figure(
         axes[row, 1].set_title(edit_title, fontsize=9)
         axes[row, 1].axis("off")
 
-    # Title
-    title_lines = [
-        f"Key: {key}",
-        f"Src: {source_prompt[:80]}",
-        f"Tgt: {target_prompt[:80]}",
-    ]
+    # Title — wrap long prompts so they are fully visible
+    import textwrap
+
+    wrap_width = 100  # characters per line for prompt wrapping
+    src_wrapped = textwrap.fill(f"Src: {source_prompt}", width=wrap_width)
+    tgt_wrapped = textwrap.fill(f"Tgt: {target_prompt}", width=wrap_width)
+
+    title_lines = [f"Key: {key}", src_wrapped, tgt_wrapped]
+
     if row_metrics:
+        # Short display names so the metrics line fits in one row
+        short_names = {
+            "clip_similarity_target_image": "CLIP_tgt",
+            "clip_similarity_target_image_edit_part": "CLIP_tgt_edit",
+            "artifact_score": "artifact",
+        }
         metric_strs = []
         for m in [
             "clip_similarity_target_image",
@@ -744,12 +753,18 @@ def create_comparison_figure(
         ]:
             v = row_metrics.get(m)
             if v is not None and v != "nan":
-                metric_strs.append(f"{m}: {float(v):.4f}")
+                label = short_names.get(m, m)
+                metric_strs.append(f"{label}: {float(v):.4f}")
         if metric_strs:
             title_lines.append(" | ".join(metric_strs))
 
-    fig.suptitle("\n".join(title_lines), fontsize=8, y=0.99, va="top")
-    fig.tight_layout(rect=[0, 0, 1, 0.92])
+    title_text = "\n".join(title_lines)
+    n_title_lines = title_text.count("\n") + 1
+    # Reserve more top space when the title has many lines
+    top_margin = max(0.88, 1.0 - 0.02 * n_title_lines)
+
+    fig.suptitle(title_text, fontsize=8, y=0.99, va="top")
+    fig.tight_layout(rect=[0, 0, 1, top_margin])
 
     save_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
