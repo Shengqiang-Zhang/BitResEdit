@@ -499,41 +499,39 @@ def worker_evaluate(
         pbar.set_postfix_str(f"{key} (cat {category})")
 
         try:
-            src_img = Image.open(src_path)
-            tgt_img = Image.open(tgt_path)
+            with Image.open(src_path) as src_img, Image.open(tgt_path) as tgt_img:
+                target_size = (image_size, image_size)
+                if src_img.size != target_size:
+                    src_img = src_img.resize(target_size, Image.Resampling.LANCZOS)
+                if tgt_img.size != target_size:
+                    tgt_img = tgt_img.resize(target_size, Image.Resampling.LANCZOS)
 
-            target_size = (image_size, image_size)
-            if src_img.size != target_size:
-                src_img = src_img.resize(target_size, Image.Resampling.LANCZOS)
-            if tgt_img.size != target_size:
-                tgt_img = tgt_img.resize(target_size, Image.Resampling.LANCZOS)
+                # Decode mask
+                mask = mask_decode(item["mask"], image_shape=(image_size, image_size))
+                mask_3ch = mask[:, :, np.newaxis].repeat(3, axis=2)
 
-            # Decode mask
-            mask = mask_decode(item["mask"], image_shape=(image_size, image_size))
-            mask_3ch = mask[:, :, np.newaxis].repeat(3, axis=2)
+                row: Dict[str, Any] = {"file_id": key, "category": category}
 
-            row: Dict[str, Any] = {"file_id": key, "category": category}
-
-            # --- PIE-Bench metrics ---
-            for metric_name in PIE_BENCH_METRICS:
-                value = calculate_metric(
-                    metrics_calculator,
-                    metric_name,
-                    src_img,
-                    tgt_img,
-                    mask_3ch,
-                    mask_3ch,
-                    original_prompt,
-                    editing_prompt,
-                )
-                # calculate_metric may return ndarray; convert to scalar
-                if isinstance(value, np.ndarray):
-                    value = (
-                        float(value.item()) if value.size == 1 else float(value.mean())
+                # --- PIE-Bench metrics ---
+                for metric_name in PIE_BENCH_METRICS:
+                    value = calculate_metric(
+                        metrics_calculator,
+                        metric_name,
+                        src_img,
+                        tgt_img,
+                        mask_3ch,
+                        mask_3ch,
+                        original_prompt,
+                        editing_prompt,
                     )
-                row[metric_name] = value
+                    # calculate_metric may return ndarray; convert to scalar
+                    if isinstance(value, np.ndarray):
+                        value = (
+                            float(value.item()) if value.size == 1 else float(value.mean())
+                        )
+                    row[metric_name] = value
 
-            # --- Blur metrics on *edited* image ---
+                # --- Blur metrics on *edited* image ---
             tgt_cv = cv2.cvtColor(np.array(tgt_img), cv2.COLOR_RGB2BGR)
             row["vol"] = variance_of_laplacian(tgt_cv)
             row["tenengrad"] = tenengrad(tgt_cv)
