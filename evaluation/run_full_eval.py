@@ -382,6 +382,44 @@ def worker_inference(
     return processed, skipped, failed, total_time
 
 
+def _assign_gpus_to_workers(
+    gpu_ids: List[int],
+    num_workers: int,
+) -> List[int]:
+    """Assign GPU IDs to workers, prioritizing higher-indexed GPUs.
+
+    Workers are distributed as evenly as possible.  When the division is
+    uneven, extra workers are assigned to **higher-indexed** GPUs first.
+
+    Returns a list of length *num_workers* where each element is the GPU
+    ID assigned to that worker.
+
+    Examples:
+        >>> _assign_gpus_to_workers([4, 5, 6, 7], 6)
+        [4, 5, 6, 6, 7, 7]
+        >>> _assign_gpus_to_workers([4, 5, 6, 7], 2)
+        [6, 7]
+    """
+    n_gpus = len(gpu_ids)
+    if num_workers <= 0:
+        raise ValueError(f"num_workers must be positive, got {num_workers}")
+    if n_gpus == 0:
+        raise ValueError("gpu_ids must not be empty")
+
+    if num_workers <= n_gpus:
+        # Fewer workers than GPUs: pick the last (highest-indexed) GPUs
+        return gpu_ids[n_gpus - num_workers :]
+
+    # More workers than GPUs: distribute evenly, extras to higher GPUs
+    base, remainder = divmod(num_workers, n_gpus)
+    assignments: List[int] = []
+    for i, gpu_id in enumerate(gpu_ids):
+        # Higher-indexed GPUs (last `remainder` ones) get base+1 workers
+        count = base + (1 if i >= n_gpus - remainder else 0)
+        assignments.extend([gpu_id] * count)
+    return assignments
+
+
 def run_inference(
     method: str,
     gpu_ids: List[int],
@@ -389,16 +427,32 @@ def run_inference(
     data_path: Path,
     output_images_dir: Path,
     edit_overrides: Optional[Dict[str, Any]] = None,
+    num_workers: Optional[int] = None,
 ) -> None:
-    """Dispatch inference across GPUs."""
-    items_list = list(items.items())
-    num_gpus = len(gpu_ids)
-    chunk_size = (len(items_list) + num_gpus - 1) // num_gpus
+    """Dispatch inference across GPUs.
 
+    When *num_workers* is given, that many worker processes are spawned
+    and distributed across *gpu_ids* (higher-indexed GPUs get more
+    workers when the split is uneven).  Default (None) spawns one worker
+    per GPU.
+    """
+    items_list = list(items.items())
+
+    if num_workers is None:
+        num_workers = len(gpu_ids)
+
+    # Clamp: never more workers than items
+    num_workers = min(num_workers, len(items_list))
+
+    worker_gpu_ids = _assign_gpus_to_workers(gpu_ids, num_workers)
+    actual_workers = len(worker_gpu_ids)
+
+    # Proportional splitting: avoids empty chunks when N < original W
+    N = len(items_list)
     worker_args = []
-    for i, gpu_id in enumerate(gpu_ids):
-        start = i * chunk_size
-        end = min((i + 1) * chunk_size, len(items_list))
+    for i, gpu_id in enumerate(worker_gpu_ids):
+        start = i * N // actual_workers
+        end = (i + 1) * N // actual_workers
         chunk = items_list[start:end]
         if chunk:
             worker_args.append(
@@ -409,18 +463,24 @@ def run_inference(
                     str(data_path),
                     str(output_images_dir),
                     i + 1,
-                    num_gpus,
+                    actual_workers,
                     edit_overrides,
                 )
             )
 
     if len(worker_args) == 1:
-        # Single-GPU: run directly (easier debugging)
+        # Single worker: run directly (easier debugging)
         worker_inference(*worker_args[0])
     else:
+        # Log GPU distribution from actual launched workers
+        from collections import Counter
+
+        launched_gpus = [wa[0] for wa in worker_args]
+        gpu_counts = Counter(launched_gpus)
+        dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
         print(
-            f"\n[Inference] Distributing {len(items_list)} images across"
-            f" {num_gpus} GPUs"
+            f"\n[Inference] Distributing {N} images across"
+            f" {len(worker_args)} workers ({dist_str})"
         )
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=len(worker_args)) as pool:
@@ -527,7 +587,9 @@ def worker_evaluate(
                     # calculate_metric may return ndarray; convert to scalar
                     if isinstance(value, np.ndarray):
                         value = (
-                            float(value.item()) if value.size == 1 else float(value.mean())
+                            float(value.item())
+                            if value.size == 1
+                            else float(value.mean())
                         )
                     row[metric_name] = value
 
@@ -1098,6 +1160,16 @@ def parse_args() -> argparse.Namespace:
             "Example: --edit-override gamma=6 threshold=0.3 cfg=4.0"
         ),
     )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help=(
+            "Number of inference worker processes. Default: one per GPU. "
+            "When num_workers > num_gpus, workers are evenly distributed "
+            "across GPUs with higher-indexed GPUs getting extra workers."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1109,6 +1181,7 @@ def run_single_method(
     output_dir: Path,
     annotation_file: Dict[str, Any],
     items: Dict[str, Any],
+    num_workers: Optional[int] = None,
 ) -> None:
     """Run the full pipeline (inference → eval → comparisons) for one method."""
     output_images_dir = output_dir / "annotation_images"
@@ -1129,6 +1202,7 @@ def run_single_method(
             data_path=data_path,
             output_images_dir=output_images_dir,
             edit_overrides=getattr(args, "_edit_overrides_dict", None),
+            num_workers=num_workers,
         )
     else:
         print("\n[Inference] Skipped (--skip-inference)")
@@ -1145,7 +1219,9 @@ def run_single_method(
             try:
                 _eval_gpu_id = int(_eval_dev_str)
             except ValueError as exc:
-                raise ValueError(f"Invalid --eval-device value: {args.eval_device!r}") from exc
+                raise ValueError(
+                    f"Invalid --eval-device value: {args.eval_device!r}"
+                ) from exc
             eval_gpu_ids = [_eval_gpu_id]
             # Also set CUDA_VISIBLE_DEVICES for consistency, though workers rely on gpu_ids
             os.environ["CUDA_VISIBLE_DEVICES"] = str(_eval_gpu_id)
@@ -1338,6 +1414,7 @@ def main() -> None:
             output_dir=output_dir,
             annotation_file=annotation_file,
             items=items,
+            num_workers=args.num_workers,
         )
 
     print("\n" + "=" * 70)
