@@ -245,6 +245,7 @@ def call_edit_image(
             scale_schedule=scale_schedule,
             gt_mask=gt_mask,
             return_intermediates=return_intermediates,
+            reassemble_cutoff=edit_cfg.get("reassemble_cutoff", None),
         )
     elif method == "avsi_robust":
         return editor.edit_image(

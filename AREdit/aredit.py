@@ -1260,6 +1260,7 @@ class AREdit:
         return_intermediates: bool = False,
         gt_mask: Optional[torch.Tensor] = None,
         cfg_insertion_layer: int = 0,
+        reassemble_cutoff: Optional[int] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, dict]]:
         """
         Main editing method.
@@ -1298,6 +1299,11 @@ class AREdit:
                 0 = apply CFG on logits (default, current behavior).
                 Negative int (e.g. -5) = apply CFG at the Nth-to-last transformer layer's
                 hidden states, skipping logits-level CFG.
+            reassemble_cutoff: Optional scale index cutoff for token reassembling.
+                When set, scales si >= reassemble_cutoff use purely generated tokens
+                (mask forced to 1) instead of reassembling source and generated tokens.
+                This can reduce blurriness caused by mixing tokens at fine scales.
+                None = reassemble at all scales (default, original AREdit behavior).
 
         Returns:
             Edited image tensor [1, 3, H, W] in [0, 1]
@@ -1329,6 +1335,19 @@ class AREdit:
             scale_schedule = [(1, h, w) for _, h, w in raw_schedule]
 
         # print("scale_schedule", scale_schedule)
+
+        # Validate reassemble_cutoff
+        if reassemble_cutoff is not None:
+            if reassemble_cutoff <= gamma:
+                raise ValueError(
+                    f"reassemble_cutoff ({reassemble_cutoff}) must be greater than "
+                    f"gamma ({gamma}). Scales < gamma are always preserved."
+                )
+            if reassemble_cutoff > len(scale_schedule):
+                raise ValueError(
+                    f"reassemble_cutoff ({reassemble_cutoff}) exceeds the number of "
+                    f"scales ({len(scale_schedule)})."
+                )
 
         # Get VAE scale schedule
         if self.model.apply_spatial_patchify:
@@ -1560,6 +1579,9 @@ class AREdit:
                     # Force preserve for first gamma scales (same as adaptive)
                     if si < gamma:
                         mask = torch.zeros_like(mask)
+                    # Force fully generated for scales >= reassemble_cutoff
+                    elif reassemble_cutoff is not None and si >= reassemble_cutoff:
+                        mask = torch.ones_like(mask)
                 else:
                     # Compute adaptive mask following AREdit paper Eq. 4
                     src_probs = cache_entry.src_probs
@@ -1574,6 +1596,9 @@ class AREdit:
                     # Force preserve for first gamma scales
                     if si < gamma:
                         mask = torch.zeros_like(mask)
+                    # Force fully generated for scales >= reassemble_cutoff
+                    elif reassemble_cutoff is not None and si >= reassemble_cutoff:
+                        mask = torch.ones_like(mask)
 
                 # Sample new tokens from target distribution
                 gen_indices = sample_from_logits(
