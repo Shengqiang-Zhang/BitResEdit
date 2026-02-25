@@ -883,7 +883,11 @@ def save_comparison_figures(
             )
         )
 
-    n_workers = min(mp.cpu_count() // 3, len(tasks), 16)
+    if not tasks:
+        print("[Comparisons] No figures to generate.")
+        return
+
+    n_workers = max(1, min(mp.cpu_count() // 3, len(tasks), 16))
     print(
         f"[Comparisons] Generating {len(tasks)} figures with"
         f" {n_workers}/{mp.cpu_count()} workers..."
