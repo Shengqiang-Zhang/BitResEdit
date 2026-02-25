@@ -1134,8 +1134,17 @@ def run_single_method(
     if not args.skip_eval:
         # If --eval-device is set, use only that single device
         if args.eval_device is not None:
-            eval_gpu_ids = gpu_ids[:1]  # fallback; single-GPU mode
-            os.environ["CUDA_VISIBLE_DEVICES"] = args.eval_device.replace("cuda:", "")
+            # Normalize formats like "cuda:0" or "0" to an integer GPU id
+            _eval_dev_str = args.eval_device
+            if _eval_dev_str.startswith("cuda:"):
+                _eval_dev_str = _eval_dev_str.split("cuda:", 1)[1]
+            try:
+                _eval_gpu_id = int(_eval_dev_str)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --eval-device value: {args.eval_device!r}") from exc
+            eval_gpu_ids = [_eval_gpu_id]
+            # Also set CUDA_VISIBLE_DEVICES for consistency, though workers rely on gpu_ids
+            os.environ["CUDA_VISIBLE_DEVICES"] = str(_eval_gpu_id)
         else:
             eval_gpu_ids = gpu_ids
 
