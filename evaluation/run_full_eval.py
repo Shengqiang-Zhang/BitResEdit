@@ -654,11 +654,14 @@ def evaluate_all(
     output_images_dir: Path,
     gpu_ids: List[int],
     image_size: int = 512,
+    num_workers: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Compute PIE-Bench + blur + artifact metrics for every image.
 
-    Dispatches evaluation across *gpu_ids* in parallel (one worker per GPU).
-    Returns a list of dicts, one per image, with all metric values.
+    Dispatches evaluation across *gpu_ids* in parallel.  When *num_workers*
+    is given, that many worker processes are spawned and distributed across
+    *gpu_ids* (higher-indexed GPUs get more workers when the split is
+    uneven).  Default (None) spawns one worker per GPU.
     """
     print("\n" + "=" * 70)
     print("Evaluating edited images...")
@@ -672,13 +675,22 @@ def evaluate_all(
         return []
 
     items_list = list(items.items())
-    num_gpus = len(gpu_ids)
-    chunk_size = (len(items_list) + num_gpus - 1) // num_gpus
 
+    if num_workers is None:
+        num_workers = len(gpu_ids)
+
+    # Clamp: never more workers than items
+    num_workers = min(num_workers, len(items_list))
+
+    worker_gpu_ids = _assign_gpus_to_workers(gpu_ids, num_workers)
+    actual_workers = len(worker_gpu_ids)
+
+    # Proportional splitting
+    N = len(items_list)
     worker_args = []
-    for i, gpu_id in enumerate(gpu_ids):
-        start = i * chunk_size
-        end = min((i + 1) * chunk_size, len(items_list))
+    for i, gpu_id in enumerate(worker_gpu_ids):
+        start = i * N // actual_workers
+        end = (i + 1) * N // actual_workers
         chunk = items_list[start:end]
         if chunk:
             worker_args.append(
@@ -689,17 +701,22 @@ def evaluate_all(
                     str(output_images_dir),
                     image_size,
                     i + 1,
-                    num_gpus,
+                    actual_workers,
                 )
             )
 
     if len(worker_args) == 1:
-        # Single-GPU: run directly (easier debugging)
+        # Single worker: run directly (easier debugging)
         rows = worker_evaluate(*worker_args[0])
     else:
+        from collections import Counter
+
+        launched_gpus = [wa[0] for wa in worker_args]
+        gpu_counts = Counter(launched_gpus)
+        dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
         print(
-            f"\n[Evaluation] Distributing {len(items_list)} images across"
-            f" {len(worker_args)} GPUs: {gpu_ids}"
+            f"\n[Evaluation] Distributing {N} images across"
+            f" {len(worker_args)} workers ({dist_str})"
         )
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=len(worker_args)) as pool:
@@ -949,7 +966,7 @@ def save_comparison_figures(
         print("[Comparisons] No figures to generate.")
         return
 
-    n_workers = max(1, min(mp.cpu_count() // 3, len(tasks), 16))
+    n_workers = max(1, min(mp.cpu_count() // 3, len(tasks)))
     print(
         f"[Comparisons] Generating {len(tasks)} figures with"
         f" {n_workers}/{mp.cpu_count()} workers..."
@@ -1233,6 +1250,7 @@ def run_single_method(
             data_path=data_path,
             output_images_dir=output_images_dir,
             gpu_ids=eval_gpu_ids,
+            num_workers=num_workers,
         )
 
         if metrics_rows:
