@@ -79,7 +79,8 @@ def create_editor(
     """Create an editor instance based on the method name.
 
     Args:
-        method: Name of the editing method ("aredit" or "avsi_robust")
+        method: Name of the editing method; one of "aredit", "avsi_robust",
+            "sfde", "csas", "dcre", "isrr", "pmc_mpt".
         infinity: The Infinity transformer model
         vae: The VAE model
         text_encoder: The text encoder
