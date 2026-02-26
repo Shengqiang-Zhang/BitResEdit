@@ -1,5 +1,5 @@
 # Model Configuration
-model_base_dir: ../EditInfinity/weights
+model_base_dir: weights
 model_path: ${model.model_base_dir}/infinity_2b_reg.pth
 vae_path: ${model.model_base_dir}/infinity_vae_d32_reg.pth
 t5_path: ${model.model_base_dir}/flan-t5-xl
