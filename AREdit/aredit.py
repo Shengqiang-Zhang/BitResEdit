@@ -1368,7 +1368,7 @@ class AREdit:
                 (1, h, w) for _, h, w in raw_schedule
             ]
 
-        print("scale_schedule", scale_schedule)
+        # print("scale_schedule", scale_schedule)
 
         # Auto-set / clamp reassemble_cutoff based on source image resolution.
         # Scales whose pixel resolution exceeds the source image inject
