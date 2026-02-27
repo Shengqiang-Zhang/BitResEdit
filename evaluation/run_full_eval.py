@@ -679,8 +679,8 @@ def evaluate_all(
     if num_workers is None:
         num_workers = len(gpu_ids)
 
-    # Clamp: never more workers than items
-    num_workers = min(num_workers, len(items_list))
+    # Clamp: never more workers than twice the number of items
+    num_workers = min(num_workers * 2, len(items_list))
 
     worker_gpu_ids = _assign_gpus_to_workers(gpu_ids, num_workers)
     actual_workers = len(worker_gpu_ids)
