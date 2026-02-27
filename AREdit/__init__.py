@@ -15,6 +15,9 @@ from .aredit import AREdit
 from .cam_edit import CAMEdit
 from .csas import CSAS
 from .dcre import DCRE
+from .ecb import ECB
+from .fdri import FDRI
+from .gbg import GBG
 from .isrr import ISRR
 from .pmc_mpt import PMC_MPT
 from .sfde import SFDE
@@ -26,6 +29,9 @@ __all__ = [
     "SFDE",
     "CSAS",
     "DCRE",
+    "ECB",
+    "FDRI",
+    "GBG",
     "ISRR",
     "PMC_MPT",
     "load_image",
