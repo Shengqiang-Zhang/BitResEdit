@@ -1338,10 +1338,10 @@ class AREdit:
 
         # Validate reassemble_cutoff
         if reassemble_cutoff is not None:
-            if reassemble_cutoff <= gamma:
+            if reassemble_cutoff < gamma:
                 raise ValueError(
-                    f"reassemble_cutoff ({reassemble_cutoff}) must be greater than "
-                    f"gamma ({gamma}). Scales < gamma are always preserved."
+                    f"reassemble_cutoff ({reassemble_cutoff}) must be >= gamma "
+                    f"({gamma}). Scales < gamma are always preserved."
                 )
             if reassemble_cutoff > len(scale_schedule):
                 raise ValueError(
