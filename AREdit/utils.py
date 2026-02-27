@@ -371,6 +371,60 @@ def display_scale_comparison_from_editor(
     )
 
 
+def display_scale_comparison_from_dcre_editor(
+    editor,
+    intermediates: dict,
+    save_path: Optional[str] = None,
+    figsize_per_image: Tuple[int, int] = (4, 4),
+) -> None:
+    """
+    Display per-scale source vs edited image comparison for a DCRE editor.
+
+    Unlike token-reassembly methods, DCRE edits in continuous VAE code space and
+    captures partial accumulated codes at each scale during editing. This function
+    uses those stored images directly from intermediates.
+
+    Args:
+        editor: DCRE editor instance with a populated cache (after calling edit_image).
+        intermediates: Dictionary returned by edit_image when return_intermediates=True.
+            Must contain 'src_images_per_scale' and 'edit_images_per_scale' keys,
+            which are only present when edit_image is called with return_intermediates=True.
+        save_path: If provided, save the figure to this path instead of displaying.
+        figsize_per_image: Size (width, height) for each image in inches.
+
+    Example:
+        edited_image, intermediates = dcre_editor.edit_image(
+            image=source_image,
+            source_prompt="a photo of a cat",
+            target_prompt="a photo of a dog",
+            return_intermediates=True,
+        )
+        display_scale_comparison_from_dcre_editor(dcre_editor, intermediates)
+    """
+    if "src_images_per_scale" not in intermediates:
+        raise ValueError(
+            "'src_images_per_scale' not found in intermediates. "
+            "Call edit_image with return_intermediates=True."
+        )
+    if "edit_images_per_scale" not in intermediates:
+        raise ValueError(
+            "'edit_images_per_scale' not found in intermediates. "
+            "Call edit_image with return_intermediates=True."
+        )
+
+    scale_schedule = getattr(editor, "scale_schedule", None) or (
+        editor.cache.scale_schedule if editor.cache is not None else None
+    )
+
+    display_scale_comparison(
+        original_images=intermediates["src_images_per_scale"],
+        edited_images=intermediates["edit_images_per_scale"],
+        scale_schedule=scale_schedule,
+        save_path=save_path,
+        figsize_per_image=figsize_per_image,
+    )
+
+
 def visualize_pre_reassemble_image(
     editor,
     intermediates: dict,
