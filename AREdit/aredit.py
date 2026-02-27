@@ -1329,7 +1329,9 @@ class AREdit:
         if scale_schedule is None:
             from .utils import get_scale_schedule_from_resolution
 
-            raw_schedule = get_scale_schedule_from_resolution(1024, 1024)
+            _, _, H, W = image.shape
+            model_pn = getattr(self.model, "pn", "1M") or "1M"
+            raw_schedule = get_scale_schedule_from_resolution(H, W, pn=model_pn)
             # Transform to (1, h, w) format expected by rope2d_freqs_grid
             scale_schedule = [(1, h, w) for _, h, w in raw_schedule]
 
