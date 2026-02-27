@@ -348,8 +348,9 @@ def display_scale_comparison_from_editor(
 
     if "final_indices" not in intermediates:
         raise ValueError(
-            "intermediates must contain 'final_indices'. "
-            "Make sure to call edit_image with return_intermediates=True."
+            "display_scale_comparison_from_editor requires 'final_indices' in "
+            "intermediates, which is only produced by token-reassembly-based editors "
+            "(not DCRE)."
         )
 
     # Get original images from source cache
@@ -418,8 +419,9 @@ def visualize_pre_reassemble_image(
 
     if "final_indices" not in intermediates or "generated_indices" not in intermediates:
         raise ValueError(
-            "intermediates must contain 'final_indices' and 'generated_indices'. "
-            "Make sure to call edit_image with return_intermediates=True."
+            "visualize_pre_reassemble_image requires 'final_indices' and "
+            "'generated_indices' in intermediates, which are only produced by "
+            "token-reassembly-based editors (not DCRE)."
         )
 
     scale_schedule = editor.cache.scale_schedule
@@ -539,8 +541,9 @@ def display_pre_reassemble_comparison(
 
     if "final_indices" not in intermediates or "generated_indices" not in intermediates:
         raise ValueError(
-            "intermediates must contain 'final_indices' and 'generated_indices'. "
-            "Make sure to call edit_image with return_intermediates=True."
+            "display_pre_reassemble_comparison requires 'final_indices' and "
+            "'generated_indices' in intermediates, which are only produced by "
+            "token-reassembly-based editors (not DCRE)."
         )
 
     scale_schedule = editor.cache.scale_schedule

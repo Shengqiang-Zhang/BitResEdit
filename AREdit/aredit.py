@@ -1128,6 +1128,11 @@ class AREdit:
         else:
             vae_scale_schedule = scale_schedule
 
+        if "final_indices" not in intermediates:
+            raise ValueError(
+                "check_edited_images requires 'final_indices' in intermediates, "
+                "which is only produced by token-reassembly-based editors (not DCRE)."
+            )
         final_indices_list = intermediates["final_indices"]
         summed_codes = 0
         reconstructed_images = []
