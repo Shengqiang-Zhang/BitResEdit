@@ -586,6 +586,37 @@ class AREdit:
         state.apply_batch_indices = None
         state.apply_scales = None
 
+    @staticmethod
+    def _compute_max_reassemble_scale(
+        input_h: int,
+        input_w: int,
+        scale_schedule: List[Tuple[int, int, int]],
+        apply_spatial_patchify: bool = False,
+    ) -> int:
+        """Compute the maximum scale index at which reassembly is valid.
+
+        Returns the first scale index whose pixel resolution exceeds the
+        source image's native resolution in *either* dimension.  Scales at
+        or beyond this index encode upsampling artifacts rather than real
+        image detail, so reassembling source tokens there would inject blur.
+
+        Returns ``len(scale_schedule)`` when the source image covers all
+        scales (i.e. no cutoff is needed).
+        """
+        vae_stride = 16
+        for si, (_t, h, w) in enumerate(scale_schedule):
+            if apply_spatial_patchify:
+                pixel_h = 2 * h * vae_stride
+                pixel_w = 2 * w * vae_stride
+            else:
+                pixel_h = h * vae_stride
+                pixel_w = w * vae_stride
+
+            if pixel_h > input_h or pixel_w > input_w:
+                return si
+
+        return len(scale_schedule)
+
     def _prepare_text_conditioning(
         self,
         text_cond: Tuple,
@@ -1333,9 +1364,41 @@ class AREdit:
             model_pn = getattr(self.model, "pn", "1M") or "1M"
             raw_schedule = get_scale_schedule_from_resolution(H, W, pn=model_pn)
             # Transform to (1, h, w) format expected by rope2d_freqs_grid
-            scale_schedule = [(1, h, w) for _, h, w in raw_schedule]
+            self.scale_schedule = scale_schedule = [
+                (1, h, w) for _, h, w in raw_schedule
+            ]
 
-        # print("scale_schedule", scale_schedule)
+        print("scale_schedule", scale_schedule)
+
+        # Auto-set / clamp reassemble_cutoff based on source image resolution.
+        # Scales whose pixel resolution exceeds the source image inject
+        # upsampling blur when their source GT tokens are reassembled.
+        max_reassemble = self._compute_max_reassemble_scale(
+            input_H, input_W, scale_schedule, self.model.apply_spatial_patchify
+        )
+        if max_reassemble < len(scale_schedule):
+            if max_reassemble < gamma:
+                # Source image is so small that the blur boundary falls within
+                # the always-preserved gamma range — no cutoff needed.
+                print(
+                    f"Note: source image {input_H}x{input_W} is lower-res "
+                    f"than scale {max_reassemble}, but gamma={gamma} already "
+                    "preserves those scales. No reassemble_cutoff auto-set."
+                )
+            elif reassemble_cutoff is None:
+                reassemble_cutoff = max_reassemble
+                print(
+                    f"Auto-setting reassemble_cutoff={reassemble_cutoff} "
+                    f"(source image {input_H}x{input_W} is lower-res than "
+                    "the model's native resolution)"
+                )
+            elif reassemble_cutoff > max_reassemble:
+                print(
+                    f"Clamping reassemble_cutoff from {reassemble_cutoff} to "
+                    f"{max_reassemble} (source image {input_H}x{input_W} is "
+                    "lower-res than the model's native resolution)"
+                )
+                reassemble_cutoff = max_reassemble
 
         # Validate reassemble_cutoff
         if reassemble_cutoff is not None:

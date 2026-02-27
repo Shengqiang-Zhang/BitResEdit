@@ -189,7 +189,10 @@ class TestSampleFromLogits:
         # With very low temperature, should favor higher logit
         rng = torch.Generator()
         rng.manual_seed(42)
-        low_temp_samples = [sample_from_logits(logits, temperature=0.01, rng=rng).item() for _ in range(100)]
+        low_temp_samples = [
+            sample_from_logits(logits, temperature=0.01, rng=rng).item()
+            for _ in range(100)
+        ]
 
         # Should heavily favor index 1
         assert sum(s == 1 for s in low_temp_samples) >= 90
@@ -293,7 +296,11 @@ class TestComputeAdaptiveMask:
 
         self.editor = MockAREdit()
         # Bind the method to our mock instance
-        self.compute_adaptive_mask = lambda *args, **kwargs: AREdit.compute_adaptive_mask(self.editor, *args, **kwargs)
+        self.compute_adaptive_mask = (
+            lambda *args, **kwargs: AREdit.compute_adaptive_mask(
+                self.editor, *args, **kwargs
+            )
+        )
 
     def test_identical_probs_zero_mask(self):
         """Identical distributions should produce all-zero mask."""
@@ -372,7 +379,9 @@ class TestReassembleTokens:
 
         self.editor = MockAREdit()
         # Bind the method to our mock instance
-        self.reassemble_tokens = lambda *args, **kwargs: AREdit.reassemble_tokens(self.editor, *args, **kwargs)
+        self.reassemble_tokens = lambda *args, **kwargs: AREdit.reassemble_tokens(
+            self.editor, *args, **kwargs
+        )
 
     def test_all_zeros_mask_returns_cached(self):
         """With mask=0 everywhere, should return cached tokens."""
@@ -577,18 +586,24 @@ class TestCacheReconstruction:
             idx_reshaped = idx_reshaped.unsqueeze(1)
 
             # Convert to codes
-            codes = aredit.vae.quantizer.lfq.indices_to_codes(idx_reshaped, label_type="bit_label")
+            codes = aredit.vae.quantizer.lfq.indices_to_codes(
+                idx_reshaped, label_type="bit_label"
+            )
 
             # Accumulate codes
             if si == 0:
                 summed_codes = codes
             else:
                 summed_codes = summed_codes + F.interpolate(
-                    codes, size=vae_scale_schedule[-1], mode=aredit.vae.quantizer.z_interplote_up
+                    codes,
+                    size=vae_scale_schedule[-1],
+                    mode=aredit.vae.quantizer.z_interplote_up,
                 )
 
         # Decode
-        img = aredit.vae.decode(summed_codes.squeeze(-3))  # [B, D, 1, H, W] -> [B, D, H, W]
+        img = aredit.vae.decode(
+            summed_codes.squeeze(-3)
+        )  # [B, D, 1, H, W] -> [B, D, H, W]
         img = (img + 1) / 2  # [-1, 1] -> [0, 1]
         img = img.clamp(0, 1)
 
@@ -613,7 +628,9 @@ class TestCacheReconstruction:
         # Verify shapes are correct for multi-scale structure
         for si, (pn, gt_idx) in enumerate(zip(scale_schedule, mock_gt_indices)):
             expected_shape = (1, pn[1], pn[2], 32)
-            assert gt_idx.shape == expected_shape, f"Scale {si}: expected {expected_shape}, got {gt_idx.shape}"
+            assert (
+                gt_idx.shape == expected_shape
+            ), f"Scale {si}: expected {expected_shape}, got {gt_idx.shape}"
 
         print("Synthetic reconstruction logic test passed!")
 
@@ -694,15 +711,23 @@ class TestCacheReconstruction:
         [
             # Add your image paths and corresponding prompts here:
             # ("/path/to/your/image.jpg", "description of the image"),
-            ("data/infinity_toy_data/images/1220076234599834949.jpg", "a photo of a dog"),
+            (
+                "data/infinity_toy_data/images/1220076234599834949.jpg",
+                "a photo of a dog",
+            ),
             pytest.param(
                 "assets/sample_dog.jpg",
                 "a photo of a dog",
-                marks=pytest.mark.skipif(not os.path.exists("assets/sample_dog.jpg"), reason="Sample image not found"),
+                marks=pytest.mark.skipif(
+                    not os.path.exists("assets/sample_dog.jpg"),
+                    reason="Sample image not found",
+                ),
             ),
         ],
     )
-    def test_cache_reconstruction_with_image(self, setup_aredit, image_path, source_prompt):
+    def test_cache_reconstruction_with_image(
+        self, setup_aredit, image_path, source_prompt
+    ):
         """
         Test cache reconstruction with a real image file.
 
@@ -731,16 +756,22 @@ class TestCacheReconstruction:
         h_div_w = H / W
 
         # Find closest aspect ratio template
-        h_div_w_template = h_div_w_templates[np.argmin(np.abs(h_div_w - h_div_w_templates))]
+        h_div_w_template = h_div_w_templates[
+            np.argmin(np.abs(h_div_w - h_div_w_templates))
+        ]
 
         # Get target resolution and reload at correct size
         tgt_h, tgt_w = dynamic_resolution_h_w[h_div_w_template][pn]["pixel"]
-        test_image = load_image(image_path, size=max(tgt_h, tgt_w), device=aredit.device)
+        test_image = load_image(
+            image_path, size=max(tgt_h, tgt_w), device=aredit.device
+        )
 
         # Resize to exact target dimensions
         import torch.nn.functional as F
 
-        test_image = F.interpolate(test_image, size=(tgt_h, tgt_w), mode="bilinear", align_corners=False)
+        test_image = F.interpolate(
+            test_image, size=(tgt_h, tgt_w), mode="bilinear", align_corners=False
+        )
 
         scale_schedule = dynamic_resolution_h_w[h_div_w_template][pn]["scales"]
         # Convert to (1, h, w) format for images
@@ -799,6 +830,93 @@ class TestCacheReconstruction:
 
         # Verify cache structure
         assert len(cache.entries) == len(scale_schedule)
+
+
+# ==============================================================================
+# Tests for AREdit._compute_max_reassemble_scale
+# ==============================================================================
+
+
+class TestComputeMaxReassembleScale:
+    """Tests for the maximum reassemble scale computation."""
+
+    # 1:1, pn="1M" → 13 scales, final latent 64×64 → pixel 1024×1024
+    SCHEDULE_1M = [
+        (1, 1, 1),
+        (2, 2, 2),
+        (3, 4, 4),
+        (4, 6, 6),
+        (5, 8, 8),
+        (6, 12, 12),
+        (7, 16, 16),
+        (9, 20, 20),
+        (11, 24, 24),
+        (13, 32, 32),
+        (15, 40, 40),
+        (17, 48, 48),
+        (21, 64, 64),
+    ]
+
+    @staticmethod
+    def _call(input_h, input_w, schedule, patchify=False):
+        from .aredit import AREdit
+
+        return AREdit._compute_max_reassemble_scale(
+            input_h, input_w, schedule, patchify
+        )
+
+    def test_full_coverage_returns_len(self):
+        """If source covers all scales, return len(schedule) (no cutoff)."""
+        result = self._call(1024, 1024, self.SCHEDULE_1M)
+        assert result == len(self.SCHEDULE_1M)
+
+    def test_512_source_returns_scale_10(self):
+        """512×512 source: last valid scale is 9 (32×32 latent = 512px).
+        Scale 10 (40×40 = 640px) exceeds → return 10."""
+        result = self._call(512, 512, self.SCHEDULE_1M)
+        assert result == 10
+
+    def test_boundary_exact_match(self):
+        """Source exactly matching a scale boundary should include that scale.
+        640×640 source matches scale 10 (40×40 = 640px) → first exceeding is 11."""
+        result = self._call(640, 640, self.SCHEDULE_1M)
+        assert result == 11
+
+    def test_very_small_source(self):
+        """16×16 source: only scale 0 (1×1 = 16px) fits → return 1."""
+        result = self._call(16, 16, self.SCHEDULE_1M)
+        assert result == 1
+
+    def test_non_square_narrow(self):
+        """512×1024: width covers all, but height limited at scale 10 (640px)."""
+        result = self._call(512, 1024, self.SCHEDULE_1M)
+        assert result == 10
+
+    def test_non_square_wide(self):
+        """1024×512: height covers all, but width limited at scale 10 (640px)."""
+        result = self._call(1024, 512, self.SCHEDULE_1M)
+        assert result == 10
+
+    def test_with_spatial_patchify(self):
+        """With patchify, pixel = 2*h*16. Scale 9 (32×32) → 1024px.
+        512×512 source: scale 0 (1×1 → 32px) fits, scale 1 (2×2 → 64px) fits,
+        but many earlier scales already exceed 512px."""
+        # With patchify: pixel_h = 2 * h * 16
+        # Scale 5 (12,12) → 2*12*16 = 384px ≤ 512 ✓
+        # Scale 6 (16,16) → 2*16*16 = 512px ≤ 512 ✓
+        # Scale 7 (20,20) → 2*20*16 = 640px > 512 ✗ → return 7
+        result = self._call(512, 512, self.SCHEDULE_1M, patchify=True)
+        assert result == 7
+
+    def test_empty_schedule(self):
+        """Empty schedule returns 0."""
+        result = self._call(512, 512, [])
+        assert result == 0
+
+    def test_source_larger_than_model(self):
+        """Source larger than model native res → all scales valid."""
+        result = self._call(2048, 2048, self.SCHEDULE_1M)
+        assert result == len(self.SCHEDULE_1M)
 
 
 if __name__ == "__main__":
