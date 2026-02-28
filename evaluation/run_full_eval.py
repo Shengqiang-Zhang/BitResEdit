@@ -49,14 +49,19 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
+from rich.console import Console
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
     Progress,
+    ProgressColumn,
+    Task,
     TextColumn,
     TimeElapsedColumn,
     TimeRemainingColumn,
 )
+from rich.table import Table
+from rich.text import Text
 
 # At the top of main(), before any work:
 logging.basicConfig(
@@ -90,6 +95,16 @@ matplotlib.use("Agg")  # non-interactive backend
 # ---------------------------------------------------------------------------
 
 
+class ImageSpeedColumn(ProgressColumn):
+    """Renders processing speed as 'X.XX s/img'."""
+
+    def render(self, task: Task) -> Text:
+        speed = task.finished_speed or task.speed
+        if speed is None or speed == 0:
+            return Text("-- s/img", style="progress.data.speed")
+        return Text(f"{1.0 / speed:.2f} s/img", style="progress.data.speed")
+
+
 class _ProgressTracker:
     """Thin wrapper: local rich.Progress in single-worker mode, shared counter otherwise."""
 
@@ -100,14 +115,13 @@ class _ProgressTracker:
                 TextColumn("[progress.description]{task.description}"),
                 BarColumn(),
                 MofNCompleteColumn(),
+                ImageSpeedColumn(),
                 TimeElapsedColumn(),
                 TimeRemainingColumn(),
                 TextColumn("{task.fields[status]}"),
             )
             self._progress.start()
-            self._task = self._progress.add_task(
-                description, total=total, status=""
-            )
+            self._task = self._progress.add_task(description, total=total, status="")
         else:
             self._progress = None
 
@@ -131,13 +145,32 @@ def _monitor_workers(
     counters: list,
     totals: List[int],
     labels: List[str],
+    ready_counter=None,
     poll_interval: float = 0.5,
 ) -> list:
-    """Display a unified rich Progress with one task per worker."""
+    """Display a unified rich Progress with one task per worker.
+
+    If *ready_counter* is provided, wait for all workers to signal readiness
+    (e.g. after model loading) before showing the progress bars so that model-
+    loading messages are not obscured.
+    """
+    num_workers = len(async_results)
+    if ready_counter is not None:
+        print(f"[Progress] Waiting for {num_workers} workers to finish loading...")
+        while ready_counter.value < num_workers:
+            # Check if any worker crashed during loading
+            if any(r.ready() for r in async_results):
+                for r in async_results:
+                    if r.ready():
+                        r.get()  # raises if worker failed
+            time.sleep(poll_interval)
+        print(f"[Progress] All {num_workers} workers ready. Starting progress bars.")
+
     with Progress(
         TextColumn("[progress.description]{task.description}"),
         BarColumn(),
         MofNCompleteColumn(),
+        ImageSpeedColumn(),
         TimeElapsedColumn(),
         TimeRemainingColumn(),
     ) as progress:
@@ -314,6 +347,7 @@ def worker_inference(
     total_workers: int,
     edit_overrides: Optional[Dict[str, Any]] = None,
     progress_counter=None,
+    ready_counter=None,
 ) -> Tuple[int, int, int, float]:
     """Run editing on a single GPU for a chunk of items."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
@@ -331,6 +365,9 @@ def worker_inference(
 
     infinity, vae, text_encoder, text_tokenizer = load_models(cfg)
     editor = create_editor(method, infinity, vae, text_encoder, text_tokenizer, cfg)
+    print(f"[Worker {worker_idx}/{total_workers}] Models loaded.")
+    if ready_counter is not None:
+        ready_counter.value += 1
 
     data_path = Path(data_path_str)
     output_path = Path(output_path_str)
@@ -576,19 +613,21 @@ def run_inference(
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
         counters = [manager.Value("i", 0) for _ in worker_args]
+        ready_counter = manager.Value("i", 0)
         totals = [len(wa[1]) for wa in worker_args]
-        labels = [
-            f"Worker {wa[5]}/{wa[6]} (GPU {wa[0]})"
-            for wa in worker_args
-        ]
+        labels = [f"Worker {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
 
         with ctx.Pool(processes=len(worker_args)) as pool:
             async_results = [
-                pool.apply_async(worker_inference, (*wa, counter))
+                pool.apply_async(worker_inference, (*wa, counter, ready_counter))
                 for wa, counter in zip(worker_args, counters)
             ]
             results = _monitor_workers(
-                async_results, counters, totals, labels
+                async_results,
+                counters,
+                totals,
+                labels,
+                ready_counter=ready_counter,
             )
 
         total_proc = sum(r[0] for r in results)
@@ -615,6 +654,7 @@ def worker_evaluate(
     worker_idx: int,
     total_workers: int,
     progress_counter=None,
+    ready_counter=None,
 ) -> List[Dict[str, Any]]:
     """Evaluate a chunk of items on a single GPU.
 
@@ -640,6 +680,8 @@ def worker_evaluate(
     iqa_musiq = pyiqa.create_metric("musiq", device=device)
     iqa_gmsd = pyiqa.create_metric("gmsd", device=device)
     print(f"{tag} pyiqa models loaded.")
+    if ready_counter is not None:
+        ready_counter.value += 1
 
     rows: List[Dict[str, Any]] = []
 
@@ -829,19 +871,21 @@ def evaluate_all(
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
         counters = [manager.Value("i", 0) for _ in worker_args]
+        ready_counter = manager.Value("i", 0)
         totals = [len(wa[1]) for wa in worker_args]
-        labels = [
-            f"Eval {wa[5]}/{wa[6]} (GPU {wa[0]})"
-            for wa in worker_args
-        ]
+        labels = [f"Eval {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
 
         with ctx.Pool(processes=len(worker_args)) as pool:
             async_results = [
-                pool.apply_async(worker_evaluate, (*wa, counter))
+                pool.apply_async(worker_evaluate, (*wa, counter, ready_counter))
                 for wa, counter in zip(worker_args, counters)
             ]
             results = _monitor_workers(
-                async_results, counters, totals, labels
+                async_results,
+                counters,
+                totals,
+                labels,
+                ready_counter=ready_counter,
             )
         rows = []
         for r in results:
@@ -1178,41 +1222,40 @@ def save_results(
 
 
 def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
-    """Pretty-print a summary table to stdout."""
-    print("\n" + "=" * 70)
-    print("Results Summary (Mean values)")
-    print("=" * 70)
+    """Pretty-print two summary tables to stdout using rich."""
+    console = Console()
 
-    # Shorter display names
-    display = {m: m[:22] for m in ALL_METRICS}
+    def _format(val: float) -> str:
+        return f"{val:.4f}" if np.isfinite(val) else "nan"
 
-    header = ["Category"] + [display[m] for m in ALL_METRICS]
-    col_w = 24
-    print(" | ".join(f"{h:>{col_w}}" for h in header))
-    print("-" * (col_w + 3) * (len(ALL_METRICS) + 1))
+    def _build_table(title: str, metrics: List[str]) -> Table:
+        table = Table(title=title, show_lines=True)
+        table.add_column("Category", style="cyan", no_wrap=True)
+        for m in metrics:
+            table.add_column(m, justify="right", style="green")
 
-    for cat in sorted(k for k in summary if k != "overall"):
-        row = [f"Cat {cat}"] + [
-            (
-                f"{summary[cat].get(m, float('nan')):.4f}"
-                if np.isfinite(summary[cat].get(m, float("nan")))
-                else "nan"
+        for cat in sorted(k for k in summary if k != "overall"):
+            table.add_row(
+                f"Cat {cat}",
+                *[_format(summary[cat].get(m, float("nan"))) for m in metrics],
             )
-            for m in ALL_METRICS
-        ]
-        print(" | ".join(f"{v:>{col_w}}" for v in row))
 
-    print("-" * (col_w + 3) * (len(ALL_METRICS) + 1))
-    row = ["Overall"] + [
-        (
-            f"{summary['overall'].get(m, float('nan')):.4f}"
-            if np.isfinite(summary["overall"].get(m, float("nan")))
-            else "nan"
+        table.add_row(
+            "[bold]Overall[/bold]",
+            *[
+                f"[bold]{_format(summary['overall'].get(m, float('nan')))}[/bold]"
+                for m in metrics
+            ],
+            style="yellow",
         )
-        for m in ALL_METRICS
-    ]
-    print(" | ".join(f"{v:>{col_w}}" for v in row))
-    print("=" * 70)
+        return table
+
+    console.print()
+    console.print(_build_table("PIE-Bench Metrics (Mean)", PIE_BENCH_METRICS))
+    console.print()
+    console.print(
+        _build_table("Blur & Artifact Metrics (Mean)", BLUR_METRICS + ARTIFACT_METRICS)
+    )
 
 
 # ===================================================================
