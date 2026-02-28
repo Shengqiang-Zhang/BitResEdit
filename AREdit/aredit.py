@@ -11,6 +11,7 @@ Key Components:
 3. Token Re-assembling: Combine cached and newly generated tokens
 """
 
+import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple, Union
 
@@ -18,6 +19,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+logger = logging.getLogger(__name__)
 
 from .utils import compute_tv_distance, sample_from_logits
 
@@ -1368,9 +1371,14 @@ class AREdit:
         # antialiasing provides the best quality for arbitrary rescaling among
         # PyTorch-native interpolation modes, closely matching Lanczos)
         if input_H != model_H or input_W != model_W:
-            print(
-                f"Resizing source image from {input_H}x{input_W} to "
-                f"{model_H}x{model_W} (model resolution for pn={model_pn})..."
+            logger.info(
+                "Resizing source image from %dx%d to %dx%d "
+                "(model resolution for pn=%s)",
+                input_H,
+                input_W,
+                model_H,
+                model_W,
+                model_pn,
             )
             image = F.interpolate(
                 image,
@@ -1796,9 +1804,12 @@ class AREdit:
         # Resize to match original input resolution if different
         _, _, output_H, output_W = img.shape
         if output_H != input_H or output_W != input_W:
-            print(
-                f"Output: Resizing image from {output_H}x{output_W} to"
-                f" {input_H}x{input_W}"
+            logger.info(
+                "Output: Resizing image from %dx%d to %dx%d",
+                output_H,
+                output_W,
+                input_H,
+                input_W,
             )
             img = F.interpolate(
                 img,

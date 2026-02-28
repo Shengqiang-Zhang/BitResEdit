@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import multiprocessing as mp
 import os
 import sys
@@ -50,6 +51,12 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
+# At the top of main(), before any work:
+logging.basicConfig(
+    level=logging.WARNING,
+    format="[%(asctime)s] %(name)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
 # ---------------------------------------------------------------------------
 # Ensure project root is importable
 # ---------------------------------------------------------------------------
