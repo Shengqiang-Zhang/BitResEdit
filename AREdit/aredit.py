@@ -1463,6 +1463,10 @@ class AREdit:
         if enable_attention_refinement:
             # Capture source attention maps for refinement.
             self._prepare_attention_refinement_cache(scale_schedule)
+        else:
+            # Disable any stale refinement state left by a previous call
+            # so the source caching pass is not corrupted.
+            self._disable_attention_refinement()
 
         # Cache source image
         cache = self.cache_source_image(
@@ -1490,9 +1494,6 @@ class AREdit:
                 attention_refine_max_resolution,
                 apply_batch_indices=[0],
             )
-        else:
-            # Ensure refinement is disabled when not requested.
-            self._disable_attention_refinement()
 
         # Encode target and negative prompts
         tgt_text_cond = self.encode_text(target_prompt)
@@ -1805,8 +1806,9 @@ class AREdit:
                     summed_codes = summed_codes + codes
 
         finally:
-            # Disable KV caching
+            # Disable KV caching and attention refinement state
             self._enable_kv_caching(False)
+            self._disable_attention_refinement()
             if cross_attn_extractor is not None:
                 cross_attn_extractor.clear()
 
