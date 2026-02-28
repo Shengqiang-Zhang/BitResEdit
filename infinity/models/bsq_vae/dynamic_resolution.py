@@ -1,6 +1,5 @@
 import json
 import numpy as np
-import tqdm
 
 vae_stride = 16
 ratio2hws = {

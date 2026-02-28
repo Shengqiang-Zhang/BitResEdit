@@ -49,7 +49,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
-from tqdm import tqdm
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 
 # At the top of main(), before any work:
 logging.basicConfig(
@@ -261,10 +268,17 @@ def worker_inference(
     failed = 0
     total_time = 0.0
 
-    pbar = tqdm(
-        items, desc=f"[Worker {worker_idx}]", unit="img", position=worker_idx - 1
+    progress = Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        TextColumn("{task.fields[status]}"),
     )
-    for key, item in pbar:
+    progress.start()
+    task = progress.add_task(f"[Worker {worker_idx}]", total=len(items), status="")
+    for key, item in items:
         image_path = item["image_path"]
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
         editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
@@ -273,11 +287,11 @@ def worker_inference(
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
 
         if output_image_path.exists():
-            pbar.set_postfix_str(f"skip {key}")
+            progress.update(task, advance=1, status=f"skip {key}")
             skipped += 1
             continue
 
-        pbar.set_postfix_str(f"{key}")
+        progress.update(task, status=f"{key}")
 
         try:
             src_image_path = data_path / "annotation_images" / image_path
@@ -328,6 +342,7 @@ def worker_inference(
 
             save_image(edited_image, str(output_image_path))
             processed += 1
+            progress.update(task, advance=1)
 
             # Save per-scale reconstructed images
             try:
@@ -380,8 +395,10 @@ def worker_inference(
             print(f"  ERROR: {e}")
             traceback.print_exc()
             failed += 1
+            progress.update(task, advance=1)
             continue
 
+    progress.stop()
     print(
         f"\n[Worker {worker_idx}] Done: {processed} processed, {skipped} skipped, "
         f"{failed} failed, {total_time:.1f}s total"
@@ -544,13 +561,17 @@ def worker_evaluate(
 
     rows: List[Dict[str, Any]] = []
 
-    pbar = tqdm(
-        items_chunk,
-        desc=tag,
-        unit="img",
-        position=worker_idx - 1 if total_workers > 1 else 0,
+    progress = Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        TextColumn("{task.fields[status]}"),
     )
-    for key, item in pbar:
+    progress.start()
+    task = progress.add_task(tag, total=len(items_chunk), status="")
+    for key, item in items_chunk:
         image_path = item["image_path"]
         category = item["editing_type_id"]
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
@@ -560,10 +581,10 @@ def worker_evaluate(
         tgt_path = output_images_dir / image_path
 
         if not tgt_path.exists():
-            pbar.set_postfix_str(f"missing {key}")
+            progress.update(task, advance=1, status=f"missing {key}")
             continue
 
-        pbar.set_postfix_str(f"{key} (cat {category})")
+        progress.update(task, status=f"{key} (cat {category})")
 
         try:
             with Image.open(src_path) as src_img, Image.open(tgt_path) as tgt_img:
@@ -645,12 +666,15 @@ def worker_evaluate(
             row["gmsd_bg"] = float(iqa_gmsd(tgt_bg, src_bg).item())
 
             rows.append(row)
+            progress.update(task, advance=1)
 
         except Exception as e:
             print(f"  {tag} ERROR on {key}: {e}")
             traceback.print_exc()
+            progress.update(task, advance=1)
             continue
 
+    progress.stop()
     print(f"\n{tag} Computed metrics for {len(rows)}/{len(items_chunk)} images")
     return rows
 

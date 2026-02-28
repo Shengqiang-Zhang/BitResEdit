@@ -1,6 +1,6 @@
 import json
 import numpy as np
-import tqdm
+from rich.progress import Progress
 
 vae_stride = 16
 ratio2hws = {
@@ -52,9 +52,11 @@ h_div_w_templates = np.array(h_div_w_templates)
 def get_h_div_w_template2indices(h_div_w_list, h_div_w_templates):
     indices = list(range(len(h_div_w_list)))
     h_div_w_template2indices = {}
-    pbar = tqdm.tqdm(total=len(indices), desc='get_h_div_w_template2indices...')
+    progress = Progress()
+    progress.start()
+    _task = progress.add_task("get_h_div_w_template2indices...", total=len(indices))
     for h_div_w, index in zip(h_div_w_list, indices):
-        pbar.update(1)
+        progress.update(_task, advance=1)
         nearest_h_div_w_template_ = h_div_w_templates[np.argmin(np.abs(h_div_w-h_div_w_templates))]
         if nearest_h_div_w_template_ not in h_div_w_template2indices:
             h_div_w_template2indices[nearest_h_div_w_template_] = []
