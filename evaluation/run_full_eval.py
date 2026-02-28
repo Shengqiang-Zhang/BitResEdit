@@ -84,6 +84,77 @@ from evaluation.metrics_calculator import (
 
 matplotlib.use("Agg")  # non-interactive backend
 
+
+# ---------------------------------------------------------------------------
+# Progress helpers (single-worker local bar / multi-worker shared counters)
+# ---------------------------------------------------------------------------
+
+
+class _ProgressTracker:
+    """Thin wrapper: local rich.Progress in single-worker mode, shared counter otherwise."""
+
+    def __init__(self, total: int, description: str, shared_counter=None):
+        self._shared = shared_counter
+        if shared_counter is None:
+            self._progress = Progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                TimeRemainingColumn(),
+                TextColumn("{task.fields[status]}"),
+            )
+            self._progress.start()
+            self._task = self._progress.add_task(
+                description, total=total, status=""
+            )
+        else:
+            self._progress = None
+
+    def advance(self, status: str = ""):
+        if self._progress is not None:
+            self._progress.update(self._task, advance=1, status=status)
+        else:
+            self._shared.value += 1
+
+    def update_status(self, status: str):
+        if self._progress is not None:
+            self._progress.update(self._task, status=status)
+
+    def stop(self):
+        if self._progress is not None:
+            self._progress.stop()
+
+
+def _monitor_workers(
+    async_results: list,
+    counters: list,
+    totals: List[int],
+    labels: List[str],
+    poll_interval: float = 0.5,
+) -> list:
+    """Display a unified rich Progress with one task per worker."""
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+    ) as progress:
+        tasks = [
+            progress.add_task(label, total=total)
+            for label, total in zip(labels, totals)
+        ]
+        while not all(r.ready() for r in async_results):
+            for i, counter in enumerate(counters):
+                progress.update(tasks[i], completed=counter.value)
+            time.sleep(poll_interval)
+        # Final update
+        for i, counter in enumerate(counters):
+            progress.update(tasks[i], completed=counter.value)
+    return [r.get() for r in async_results]
+
+
 # ---------------------------------------------------------------------------
 # PIE-Bench metric names
 # ---------------------------------------------------------------------------
@@ -242,6 +313,7 @@ def worker_inference(
     worker_idx: int,
     total_workers: int,
     edit_overrides: Optional[Dict[str, Any]] = None,
+    progress_counter=None,
 ) -> Tuple[int, int, int, float]:
     """Run editing on a single GPU for a chunk of items."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
@@ -268,16 +340,11 @@ def worker_inference(
     failed = 0
     total_time = 0.0
 
-    progress = Progress(
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        TimeElapsedColumn(),
-        TimeRemainingColumn(),
-        TextColumn("{task.fields[status]}"),
+    tracker = _ProgressTracker(
+        total=len(items),
+        description=f"[Worker {worker_idx}]",
+        shared_counter=progress_counter,
     )
-    progress.start()
-    task = progress.add_task(f"[Worker {worker_idx}]", total=len(items), status="")
     for key, item in items:
         image_path = item["image_path"]
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
@@ -287,11 +354,11 @@ def worker_inference(
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
 
         if output_image_path.exists():
-            progress.update(task, advance=1, status=f"skip {key}")
+            tracker.advance(status=f"skip {key}")
             skipped += 1
             continue
 
-        progress.update(task, status=f"{key}")
+        tracker.update_status(f"{key}")
 
         try:
             src_image_path = data_path / "annotation_images" / image_path
@@ -342,7 +409,7 @@ def worker_inference(
 
             save_image(edited_image, str(output_image_path))
             processed += 1
-            progress.update(task, advance=1)
+            tracker.advance()
 
             # Save per-scale reconstructed images
             try:
@@ -395,10 +462,10 @@ def worker_inference(
             print(f"  ERROR: {e}")
             traceback.print_exc()
             failed += 1
-            progress.update(task, advance=1)
+            tracker.advance()
             continue
 
-    progress.stop()
+    tracker.stop()
     print(
         f"\n[Worker {worker_idx}] Done: {processed} processed, {skipped} skipped, "
         f"{failed} failed, {total_time:.1f}s total"
@@ -507,8 +574,22 @@ def run_inference(
             f" {len(worker_args)} workers ({dist_str})"
         )
         ctx = mp.get_context("spawn")
+        manager = ctx.Manager()
+        counters = [manager.Value("i", 0) for _ in worker_args]
+        totals = [len(wa[1]) for wa in worker_args]
+        labels = [
+            f"Worker {wa[5]}/{wa[6]} (GPU {wa[0]})"
+            for wa in worker_args
+        ]
+
         with ctx.Pool(processes=len(worker_args)) as pool:
-            results = pool.starmap(worker_inference, worker_args)
+            async_results = [
+                pool.apply_async(worker_inference, (*wa, counter))
+                for wa, counter in zip(worker_args, counters)
+            ]
+            results = _monitor_workers(
+                async_results, counters, totals, labels
+            )
 
         total_proc = sum(r[0] for r in results)
         total_skip = sum(r[1] for r in results)
@@ -533,6 +614,7 @@ def worker_evaluate(
     image_size: int,
     worker_idx: int,
     total_workers: int,
+    progress_counter=None,
 ) -> List[Dict[str, Any]]:
     """Evaluate a chunk of items on a single GPU.
 
@@ -561,16 +643,11 @@ def worker_evaluate(
 
     rows: List[Dict[str, Any]] = []
 
-    progress = Progress(
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        TimeElapsedColumn(),
-        TimeRemainingColumn(),
-        TextColumn("{task.fields[status]}"),
+    tracker = _ProgressTracker(
+        total=len(items_chunk),
+        description=tag,
+        shared_counter=progress_counter,
     )
-    progress.start()
-    task = progress.add_task(tag, total=len(items_chunk), status="")
     for key, item in items_chunk:
         image_path = item["image_path"]
         category = item["editing_type_id"]
@@ -581,10 +658,10 @@ def worker_evaluate(
         tgt_path = output_images_dir / image_path
 
         if not tgt_path.exists():
-            progress.update(task, advance=1, status=f"missing {key}")
+            tracker.advance(status=f"missing {key}")
             continue
 
-        progress.update(task, status=f"{key} (cat {category})")
+        tracker.update_status(f"{key} (cat {category})")
 
         try:
             with Image.open(src_path) as src_img, Image.open(tgt_path) as tgt_img:
@@ -666,15 +743,15 @@ def worker_evaluate(
             row["gmsd_bg"] = float(iqa_gmsd(tgt_bg, src_bg).item())
 
             rows.append(row)
-            progress.update(task, advance=1)
+            tracker.advance()
 
         except Exception as e:
             print(f"  {tag} ERROR on {key}: {e}")
             traceback.print_exc()
-            progress.update(task, advance=1)
+            tracker.advance()
             continue
 
-    progress.stop()
+    tracker.stop()
     print(f"\n{tag} Computed metrics for {len(rows)}/{len(items_chunk)} images")
     return rows
 
@@ -750,8 +827,22 @@ def evaluate_all(
             f" {len(worker_args)} workers ({dist_str})"
         )
         ctx = mp.get_context("spawn")
+        manager = ctx.Manager()
+        counters = [manager.Value("i", 0) for _ in worker_args]
+        totals = [len(wa[1]) for wa in worker_args]
+        labels = [
+            f"Eval {wa[5]}/{wa[6]} (GPU {wa[0]})"
+            for wa in worker_args
+        ]
+
         with ctx.Pool(processes=len(worker_args)) as pool:
-            results = pool.starmap(worker_evaluate, worker_args)
+            async_results = [
+                pool.apply_async(worker_evaluate, (*wa, counter))
+                for wa, counter in zip(worker_args, counters)
+            ]
+            results = _monitor_workers(
+                async_results, counters, totals, labels
+            )
         rows = []
         for r in results:
             rows.extend(r)
