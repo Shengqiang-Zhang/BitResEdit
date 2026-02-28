@@ -1404,35 +1404,11 @@ class AREdit:
 
         # print("scale_schedule", scale_schedule)
 
-        # Auto-set / clamp reassemble_cutoff based on source image resolution.
-        # Scales whose pixel resolution exceeds the source image inject
-        # upsampling blur when their source GT tokens are reassembled.
-        max_reassemble = self._compute_max_reassemble_scale(
-            model_H, model_W, scale_schedule, self.model.apply_spatial_patchify
-        )
-        if max_reassemble < len(scale_schedule):
-            if max_reassemble < gamma:
-                # Source image is so small that the blur boundary falls within
-                # the always-preserved gamma range — no cutoff needed.
-                print(
-                    f"Note: source image {input_H}x{input_W} is lower-res "
-                    f"than scale {max_reassemble}, but gamma={gamma} already "
-                    "preserves those scales. No reassemble_cutoff auto-set."
-                )
-            elif reassemble_cutoff is None:
-                reassemble_cutoff = max_reassemble
-                print(
-                    f"Auto-setting reassemble_cutoff={reassemble_cutoff} "
-                    f"(source image {input_H}x{input_W} is lower-res than "
-                    "the model's native resolution)"
-                )
-            elif reassemble_cutoff > max_reassemble:
-                print(
-                    f"Clamping reassemble_cutoff from {reassemble_cutoff} to "
-                    f"{max_reassemble} (source image {input_H}x{input_W} is "
-                    "lower-res than the model's native resolution)"
-                )
-                reassemble_cutoff = max_reassemble
+        # Note: The source image is always resized to the model's native
+        # resolution (model_H × model_W) above, so every scale's pixel
+        # resolution is within the source resolution.  Auto-setting
+        # reassemble_cutoff based on resolution mismatch is therefore
+        # unnecessary — the caller should set it explicitly if desired.
 
         # Validate reassemble_cutoff
         if reassemble_cutoff is not None:
