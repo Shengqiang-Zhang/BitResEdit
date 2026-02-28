@@ -1351,6 +1351,35 @@ class AREdit:
         # Store original input size for output resizing
         _, _, input_H, input_W = image.shape
 
+        # Determine the model's native resolution for this aspect ratio
+        from infinity.utils.dynamic_resolution import (
+            dynamic_resolution_h_w,
+            h_div_w_templates,
+        )
+
+        model_pn = getattr(self.model, "pn", "1M") or "1M"
+        h_div_w = input_H / input_W
+        h_div_w_template = h_div_w_templates[
+            np.argmin(np.abs(float(h_div_w) - h_div_w_templates))
+        ]
+        model_H, model_W = dynamic_resolution_h_w[h_div_w_template][model_pn]["pixel"]
+
+        # Resize source image to model resolution if different (bicubic with
+        # antialiasing provides the best quality for arbitrary rescaling among
+        # PyTorch-native interpolation modes, closely matching Lanczos)
+        if input_H != model_H or input_W != model_W:
+            print(
+                f"Resizing source image from {input_H}x{input_W} to "
+                f"{model_H}x{model_W} (model resolution for pn={model_pn})..."
+            )
+            image = F.interpolate(
+                image,
+                size=(model_H, model_W),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
+            )
+
         # Set random seed if provided
         rng = None
         if seed is not None:
@@ -1361,13 +1390,13 @@ class AREdit:
         if scale_schedule is None:
             scale_schedule = getattr(self.model, "raw_scale_schedule", None)
 
-        # If still None, compute from model's native resolution (not source image resolution)
+        # If still None, compute from model's native resolution
         if scale_schedule is None:
             from .utils import get_scale_schedule_from_resolution
 
-            _, _, H, W = image.shape
-            model_pn = getattr(self.model, "pn", "1M") or "1M"
-            raw_schedule = get_scale_schedule_from_resolution(H, W, pn=model_pn)
+            raw_schedule = get_scale_schedule_from_resolution(
+                model_H, model_W, pn=model_pn
+            )
             # Transform to (1, h, w) format expected by rope2d_freqs_grid
             self.scale_schedule = scale_schedule = [
                 (1, h, w) for _, h, w in raw_schedule
@@ -1379,7 +1408,7 @@ class AREdit:
         # Scales whose pixel resolution exceeds the source image inject
         # upsampling blur when their source GT tokens are reassembled.
         max_reassemble = self._compute_max_reassemble_scale(
-            input_H, input_W, scale_schedule, self.model.apply_spatial_patchify
+            model_H, model_W, scale_schedule, self.model.apply_spatial_patchify
         )
         if max_reassemble < len(scale_schedule):
             if max_reassemble < gamma:
@@ -1794,8 +1823,13 @@ class AREdit:
                 f" {input_H}x{input_W}"
             )
             img = F.interpolate(
-                img, size=(input_H, input_W), mode="bilinear", align_corners=False
+                img,
+                size=(input_H, input_W),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
             )
+            img = img.clamp(0, 1)
 
         if return_intermediates:
             return img, intermediates
