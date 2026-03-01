@@ -11,29 +11,36 @@ uses three key components:
 3. Token re-assembling for combining cached and new tokens
 """
 
+# Backward-compatible re-exports: these classes moved to ResidualEdit/
+from ResidualEdit.dcre import DCRE  # noqa: F401
+from ResidualEdit.ecb import ECB  # noqa: F401
+from ResidualEdit.fdri import FDRI  # noqa: F401
+from ResidualEdit.gbg import GBG  # noqa: F401
+from ResidualEdit.sfde import SFDE  # noqa: F401
+
 from .aredit import AREdit
 from .cam_edit import CAMEdit
 from .csas import CSAS
-from .dcre import DCRE
-from .ecb import ECB
-from .fdri import FDRI
-from .gbg import GBG
+from .infinity_editor import CacheEntry, EditCache, InfinityEditor
 from .isrr import ISRR
 from .pmc_mpt import PMC_MPT
-from .sfde import SFDE
 from .utils import compute_tv_distance, load_image, save_image
 
 __all__ = [
+    "InfinityEditor",
     "AREdit",
     "CAMEdit",
-    "SFDE",
     "CSAS",
+    "ISRR",
+    "PMC_MPT",
+    "CacheEntry",
+    "EditCache",
+    # Backward-compatible re-exports (canonical home: ResidualEdit)
     "DCRE",
     "ECB",
     "FDRI",
     "GBG",
-    "ISRR",
-    "PMC_MPT",
+    "SFDE",
     "load_image",
     "save_image",
     "compute_tv_distance",

@@ -139,7 +139,7 @@ def create_editor(
             enable_head_selection=avsi_cfg.get("enable_head_selection", True),
         )
     elif method == "sfde":
-        from AREdit.sfde import SFDE
+        from ResidualEdit.sfde import SFDE
 
         return SFDE(
             model=infinity,
@@ -161,7 +161,7 @@ def create_editor(
             dtype=dtype,
         )
     elif method == "dcre":
-        from AREdit.dcre import DCRE
+        from ResidualEdit.dcre import DCRE
 
         return DCRE(
             model=infinity,

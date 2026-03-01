@@ -1,0 +1,36 @@
+"""
+ResidualEdit: Continuous Code-Space Residual Injection for Image Editing
+
+This package implements a family of training-free image editing methods that
+operate in continuous VAE code space rather than discrete token space.
+All methods in this family share a common formulation:
+
+    C_edit = C_src + G ⊙ (C_tgt - C_src)
+
+where G is a soft spatial gate and C_src, C_tgt are continuous codes from the
+source and target distributions respectively.
+
+Methods:
+- DCRE: Dual-Codebook Residual Editing (base residual method)
+- ECB: Expected Code Blending (probability-weighted expected codes)
+- GBG: Gaussian-Blurred Gate Fusion (DCRE with spatial smoothing)
+- FDRI: Frequency-Domain Residual Injection (frequency-band-aware editing)
+- SFDE: Scale-Frequency Disentangled Editing (scale-frequency-aware strategies)
+"""
+
+from .dcre import DCRE
+from .ecb import ECB
+from .fdri import FDRI
+from .gbg import GBG
+from .residual_editor import ResidualEditor
+from .sfde import SFDE
+
+__all__ = [
+    "ResidualEditor",
+    "DCRE",
+    "ECB",
+    "FDRI",
+    "GBG",
+    "SFDE",
+]
+__version__ = "0.1.0"
