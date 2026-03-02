@@ -82,6 +82,11 @@ class _AttentionRefineState:
     cached_attn: Optional[List[Optional[torch.Tensor]]] = None
     attn_sum: Optional[List[Optional[torch.Tensor]]] = None
     attn_count: Optional[List[int]] = None
+    capture_edit_region: bool = False
+    edit_token_indices: Optional[List[int]] = None
+    edit_region_apply_scales: Optional[List[bool]] = None
+    edit_region_sum: Optional[List[Optional[torch.Tensor]]] = None
+    edit_region_count: Optional[List[int]] = None
 
 
 class _RefinedCrossAttention(nn.Module):
@@ -100,6 +105,12 @@ class _RefinedCrossAttention(nn.Module):
         # Decide when to bypass flash attention for capture/refinement.
         if self.state.capture:
             return True
+        if self.state.capture_edit_region:
+            if self.state.edit_region_apply_scales is None:
+                return True
+            if self.state.scale_idx < len(self.state.edit_region_apply_scales):
+                if self.state.edit_region_apply_scales[self.state.scale_idx]:
+                    return True
         if not self.state.enabled:
             return False
         if self.state.apply_scales is None:
@@ -123,6 +134,79 @@ class _RefinedCrossAttention(nn.Module):
                 self.state.attn_sum[scale_idx] + attn_mean.detach()
             )
             self.state.attn_count[scale_idx] += 1
+
+    def _accumulate_edit_region_attention(
+        self,
+        attn_weights: torch.Tensor,
+        seq_lens: List[int],
+    ) -> None:
+        """Aggregate query-side attention mass toward edited text tokens.
+
+        The captured map is per scale and averaged over selected batches/layers:
+        map[q] = mean_h mean_{k in edited_tokens} attn[h, q, k].
+        """
+        if not self.state.capture_edit_region:
+            return
+        if self.state.edit_token_indices is None:
+            return
+        if self.state.edit_region_sum is None or self.state.edit_region_count is None:
+            return
+        if self.state.scale_schedule is None:
+            return
+
+        scale_idx = self.state.scale_idx
+        if scale_idx >= len(self.state.scale_schedule):
+            return
+        if scale_idx >= len(self.state.edit_region_sum):
+            return
+        if self.state.edit_region_apply_scales is not None:
+            if scale_idx >= len(self.state.edit_region_apply_scales):
+                return
+            if not self.state.edit_region_apply_scales[scale_idx]:
+                return
+
+        _, scale_h, scale_w = self.state.scale_schedule[scale_idx]
+        _, _, query_len, _ = attn_weights.shape
+        if scale_h * scale_w != query_len:
+            return
+
+        batch_indices = self.state.apply_batch_indices or [0]
+        per_batch_maps: List[torch.Tensor] = []
+        for batch_idx in batch_indices:
+            if batch_idx >= attn_weights.shape[0]:
+                continue
+            tgt_len = seq_lens[batch_idx]
+            valid_token_indices = [
+                token_idx
+                for token_idx in self.state.edit_token_indices
+                if 0 <= token_idx < tgt_len
+            ]
+            if not valid_token_indices:
+                continue
+            token_idx_tensor = torch.tensor(
+                valid_token_indices,
+                device=attn_weights.device,
+                dtype=torch.long,
+            )
+            # [heads, query, edited_tokens] -> [query]
+            query_map = attn_weights[batch_idx, :, :, token_idx_tensor].mean(
+                dim=(0, 2)
+            )
+            per_batch_maps.append(query_map.reshape(scale_h, scale_w))
+
+        if not per_batch_maps:
+            return
+
+        # Keep a singleton channel dimension: [1, H, W]
+        scale_map = torch.stack(per_batch_maps, dim=0).mean(dim=0, keepdim=True)
+        if self.state.edit_region_sum[scale_idx] is None:
+            self.state.edit_region_sum[scale_idx] = scale_map.detach().clone()
+            self.state.edit_region_count[scale_idx] = 1
+        else:
+            self.state.edit_region_sum[scale_idx] = (
+                self.state.edit_region_sum[scale_idx] + scale_map.detach()
+            )
+            self.state.edit_region_count[scale_idx] += 1
 
     def _apply_attention_refinement(
         self, attn_weights: torch.Tensor, seq_lens: List[int]
@@ -270,6 +354,7 @@ class _RefinedCrossAttention(nn.Module):
             self._accumulate_attention(attn_mean)
 
         attn_weights = self._apply_attention_refinement(attn_weights, seq_lens)
+        self._accumulate_edit_region_attention(attn_weights, seq_lens)
 
         if kv_proj is None:
             kv_proj = F.linear(
@@ -585,6 +670,50 @@ class InfinityEditor:
         state.token_map = None
         state.apply_batch_indices = None
         state.apply_scales = None
+        state.capture_edit_region = False
+        state.edit_token_indices = None
+        state.edit_region_apply_scales = None
+        state.edit_region_sum = None
+        state.edit_region_count = None
+
+    def _prepare_edit_region_capture(
+        self,
+        scale_schedule: List[Tuple[int, int, int]],
+        edit_token_indices: List[int],
+        max_resolution: int,
+        apply_batch_indices: List[int],
+    ) -> None:
+        """Prepare per-scale capture of edited-token cross-attention maps."""
+        self._ensure_attention_refinement_wrapped()
+        state = self._attn_refine_state
+        state.scale_schedule = scale_schedule
+        state.capture_edit_region = True
+        state.edit_token_indices = edit_token_indices
+        state.apply_batch_indices = apply_batch_indices
+        state.edit_region_apply_scales = [
+            max(pn[1], pn[2]) <= max_resolution for pn in scale_schedule
+        ]
+        state.edit_region_sum = [None for _ in scale_schedule]
+        state.edit_region_count = [0 for _ in scale_schedule]
+
+    def _get_captured_edit_region_map(
+        self,
+        scale_idx: int,
+    ) -> Optional[torch.Tensor]:
+        """Return the averaged edited-token attention map for one scale."""
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return None
+        state = self._attn_refine_state
+        if state.edit_region_sum is None or state.edit_region_count is None:
+            return None
+        if scale_idx >= len(state.edit_region_sum):
+            return None
+        if state.edit_region_sum[scale_idx] is None:
+            return None
+        count = state.edit_region_count[scale_idx]
+        if count <= 0:
+            return None
+        return (state.edit_region_sum[scale_idx] / float(count)).detach().clone()
 
     @staticmethod
     def _compute_max_reassemble_scale(
