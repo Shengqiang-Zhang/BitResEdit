@@ -27,6 +27,10 @@ Usage:
     python evaluation/run_full_eval.py --method aredit --gpus 7 \
         --output-dir test_outputs/aredit_gamma6 \
         --edit-override gamma=6 threshold=0.3
+
+    # Run on a single specific example by key
+    python evaluation/run_full_eval.py --method aredit --gpus 7 \
+        --output-dir test_outputs/aredit_eval --example-key 000000000010
 """
 
 from __future__ import annotations
@@ -1352,6 +1356,15 @@ def parse_args() -> argparse.Namespace:
             "across GPUs with higher-indexed GPUs getting extra workers."
         ),
     )
+    parser.add_argument(
+        "--example-key",
+        type=str,
+        default=None,
+        help=(
+            "Run on a single specific example by its annotation key "
+            "(e.g. '000000000010'). Overrides --num-samples and sampling."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1570,10 +1583,22 @@ def main() -> None:
         annotation_file = json.load(f)
     print(f"Loaded {len(annotation_file)} annotations")
 
-    # Sample examples (shared across methods)
-    items = sample_examples(
-        annotation_file, args.num_samples, args.seed, base_output_dir
-    )
+    # Select examples: single key or sampled set
+    if args.example_key is not None:
+        key = args.example_key
+        if key not in annotation_file:
+            print(f"ERROR: Example key {key!r} not found in {mapping_path}")
+            print(
+                f"  Available keys start with: "
+                f"{', '.join(sorted(annotation_file.keys())[:5])} ..."
+            )
+            sys.exit(1)
+        items = {key: annotation_file[key]}
+        print(f"Running on single example: {key}")
+    else:
+        items = sample_examples(
+            annotation_file, args.num_samples, args.seed, base_output_dir
+        )
     print(f"Working with {len(items)} examples")
 
     # Run each method sequentially
