@@ -117,6 +117,12 @@ class _RefinedCrossAttention(nn.Module):
             if self.state.scale_idx < len(self.state.edit_region_apply_scales):
                 if self.state.edit_region_apply_scales[self.state.scale_idx]:
                     return True
+        if self.state.capture_tgt_edit_region:
+            if self.state.tgt_edit_region_apply_scales is None:
+                return True
+            if self.state.scale_idx < len(self.state.tgt_edit_region_apply_scales):
+                if self.state.tgt_edit_region_apply_scales[self.state.scale_idx]:
+                    return True
         if not self.state.enabled:
             return False
         if self.state.apply_scales is None:
@@ -755,6 +761,11 @@ class InfinityEditor:
         ]
         state.tgt_edit_region_sum = [None for _ in scale_schedule]
         state.tgt_edit_region_count = [0 for _ in scale_schedule]
+        # Ensure shared fields are set even when source capture is disabled.
+        if state.scale_schedule is None:
+            state.scale_schedule = scale_schedule
+        if state.apply_batch_indices is None:
+            state.apply_batch_indices = apply_batch_indices
 
     def _get_captured_edit_region_map(
         self,
