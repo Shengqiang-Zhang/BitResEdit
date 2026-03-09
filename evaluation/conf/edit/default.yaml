@@ -20,3 +20,19 @@ mask_threshold: 0.5          # Threshold for edit mask
 min_mask_ratio: 0.01         # Minimum mask ratio
 freeze_background_until: null  # Scale index until which to freeze background (null = disabled)
 
+# DCRE-specific parameters
+gate_temperature: 5.0  # Sigmoid steepness for divergence-based gating
+gate_bias: 0.0  # Bias term for divergence-based gating logits
+residual_scale: 1.0  # Global multiplier on code-space residuals
+enable_cross_attn_mask_constraint: true  # Legacy toggle for cross-attn masking
+cross_attn_mask_quantile: 0.75  # Quantile used to binarize attention maps
+cross_attn_mask_max_resolution: 64  # Max resolution for cross-attn mask capture
+cross_attn_keep_components: 1  # Number of connected components to preserve
+cross_attn_mask_mode: null  # none, per_scale, composite, or null for legacy behavior
+composite_blur_kernel: 5  # Gaussian kernel size for composite mask smoothing
+composite_blur_sigma: 2.0  # Gaussian sigma for composite mask smoothing
+soft_mask_temperature: 10.0  # Sigmoid steepness for soft attention masks
+soft_mask_threshold: 0.5  # Midpoint for soft attention-mask sharpening
+elastic_gating_alpha: 1.0  # Base alpha for attention-guided elastic gating
+elastic_gating_alpha_decay: false  # Linearly decay elastic-gating alpha by scale
+elastic_gating_max_resolution: 64  # Max resolution for elastic-gating attention capture

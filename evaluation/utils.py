@@ -163,6 +163,7 @@ def create_editor(
     elif method == "dcre":
         from ResidualEdit.dcre import DCRE
 
+        dcre_cfg = cfg.edit
         return DCRE(
             model=infinity,
             vae=vae,
@@ -170,6 +171,35 @@ def create_editor(
             text_tokenizer=text_tokenizer,
             device=device,
             dtype=dtype,
+            # Forward DCRE-specific config so CLI edit overrides affect
+            # attention-guided elastic gating and mask behavior.
+            gate_temperature=dcre_cfg.get("gate_temperature", 5.0),
+            gate_bias=dcre_cfg.get("gate_bias", 0.0),
+            residual_scale=dcre_cfg.get("residual_scale", 1.0),
+            enable_cross_attn_mask_constraint=dcre_cfg.get(
+                "enable_cross_attn_mask_constraint", True
+            ),
+            cross_attn_mask_quantile=dcre_cfg.get(
+                "cross_attn_mask_quantile", 0.75
+            ),
+            cross_attn_mask_max_resolution=dcre_cfg.get(
+                "cross_attn_mask_max_resolution", 64
+            ),
+            cross_attn_keep_components=dcre_cfg.get(
+                "cross_attn_keep_components", 1
+            ),
+            cross_attn_mask_mode=dcre_cfg.get("cross_attn_mask_mode", None),
+            composite_blur_kernel=dcre_cfg.get("composite_blur_kernel", 5),
+            composite_blur_sigma=dcre_cfg.get("composite_blur_sigma", 2.0),
+            soft_mask_temperature=dcre_cfg.get("soft_mask_temperature", 10.0),
+            soft_mask_threshold=dcre_cfg.get("soft_mask_threshold", 0.5),
+            elastic_gating_alpha=dcre_cfg.get("elastic_gating_alpha", 1.0),
+            elastic_gating_alpha_decay=dcre_cfg.get(
+                "elastic_gating_alpha_decay", False
+            ),
+            elastic_gating_max_resolution=dcre_cfg.get(
+                "elastic_gating_max_resolution", 64
+            ),
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR
