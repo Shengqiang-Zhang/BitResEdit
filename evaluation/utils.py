@@ -200,6 +200,19 @@ def create_editor(
             elastic_gating_max_resolution=dcre_cfg.get(
                 "elastic_gating_max_resolution", 64
             ),
+            elastic_gating_src_suppression_beta=dcre_cfg.get(
+                "elastic_gating_src_suppression_beta", 0.0
+            ),
+            elastic_gating_min_gate=dcre_cfg.get("elastic_gating_min_gate", 0.0),
+            elastic_gating_min_gate_coarse=dcre_cfg.get(
+                "elastic_gating_min_gate_coarse", 0.0
+            ),
+            elastic_gating_coarse_cutoff=dcre_cfg.get(
+                "elastic_gating_coarse_cutoff", 2
+            ),
+            elastic_gating_partial_freeze_scale=dcre_cfg.get(
+                "elastic_gating_partial_freeze_scale", 0.0
+            ),
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR
@@ -307,6 +320,7 @@ def call_edit_image(
             top_k=edit_cfg.top_k,
             top_p=edit_cfg.top_p,
             gamma=edit_cfg.gamma,
+            negative_prompt=edit_cfg.get("negative_prompt", ""),
             # threshold=edit_cfg.threshold,
             # mask_mode=edit_cfg.mask_mode,
             seed=cfg.runtime.seed,

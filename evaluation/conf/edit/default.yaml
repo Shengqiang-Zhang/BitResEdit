@@ -36,3 +36,8 @@ soft_mask_threshold: 0.5  # Midpoint for soft attention-mask sharpening
 elastic_gating_alpha: 1.0  # Base alpha for attention-guided elastic gating
 elastic_gating_alpha_decay: false  # Linearly decay elastic-gating alpha by scale
 elastic_gating_max_resolution: 64  # Max resolution for elastic-gating attention capture
+elastic_gating_src_suppression_beta: 0.0  # Suppress source-attended regions in the elastic replacement mask
+elastic_gating_min_gate: 0.0  # Minimum elastic gate inside the replacement region at active scales
+elastic_gating_min_gate_coarse: 0.0  # Stronger minimum elastic gate for coarse active scales
+elastic_gating_coarse_cutoff: 2  # Last active scale index treated as coarse for minimum-gate enforcement
+elastic_gating_partial_freeze_scale: 0.0  # Optional early-scale elastic floor before gamma instead of a hard zero gate
