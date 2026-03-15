@@ -635,6 +635,9 @@ class InfinityEditor:
             if not isinstance(block, CrossAttnBlock):
                 continue
             if isinstance(block.ca, _RefinedCrossAttention):
+                # Rebind the shared wrapper state when a new editor instance
+                # reuses an already-wrapped model inside the same notebook.
+                block.ca.state = self._attn_refine_state
                 continue
             block.ca = _RefinedCrossAttention(block.ca, self._attn_refine_state)
 
