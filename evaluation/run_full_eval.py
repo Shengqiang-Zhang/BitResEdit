@@ -474,8 +474,12 @@ def worker_inference(
                     for si, simg in enumerate(src_scale_imgs):
                         tv_save_image(simg, str(scale_dir / f"src_scale_{si}.png"))
 
-                # Edited per-scale images from intermediates
-                if intermediates is not None and "final_indices" in intermediates:
+                # Edited per-scale images from intermediates.
+                if intermediates is not None and "edit_images_per_scale" in intermediates:
+                    edit_scale_imgs = intermediates["edit_images_per_scale"]
+                    for si, eimg in enumerate(edit_scale_imgs):
+                        tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
+                elif intermediates is not None and "final_indices" in intermediates:
                     edit_scale_imgs = editor.check_edited_images(
                         intermediates, scale_schedule
                     )
@@ -1059,8 +1063,12 @@ def _generate_one_figure(args: Tuple) -> Optional[str]:
         si += 1
 
     if si == 0:
+        has_any_src = any(scale_dir.glob("src_scale_*.png"))
+        has_any_edit = any(scale_dir.glob("edit_scale_*.png"))
+        missing_desc = "edited" if has_any_src and not has_any_edit else "source and edited"
         raise RuntimeError(
             f"Missing per-scale images for key {key} in {scale_dir}. "
+            f"Could not find the required {missing_desc} per-scale PNGs. "
             "Please delete existing edited images and re-run inference "
             "to generate per-scale reconstructions."
         )
