@@ -19,9 +19,14 @@ class ArtifactMetricColumns:
     musiq: str = "musiq"
 
     def ordered(self) -> tuple[str, str, str, str, str]:
-        """Return metric columns in the aggregate-score computation order."""
-        # Keep column order deterministic for extraction and reporting.
+        """Return all artifact-reporting metric columns in a stable order."""
+        # Preserve the historical CSV schema even though bg metrics are auxiliary.
         return (self.niqe, self.brisque, self.lpips_bg, self.gmsd_bg, self.musiq)
+
+    def aggregate(self) -> tuple[str, str, str]:
+        """Return the no-reference metrics used by the artifact aggregate."""
+        # Keep the aggregate focused on visual artifact severity only.
+        return (self.niqe, self.brisque, self.musiq)
 
 
 def _safe_float(value: object) -> float:
@@ -72,12 +77,17 @@ def compute_artifact_components(
     rows: Sequence[Mapping[str, object]],
     columns: ArtifactMetricColumns = ArtifactMetricColumns(),
 ) -> dict[str, np.ndarray]:
-    """Compute z-scored components used by the artifact aggregate score."""
-    # Z-normalize each metric independently over valid rows.
-    arrays = _extract_metric_arrays(rows=rows, columns=columns)
+    """Compute z-scored no-reference components used by the artifact score."""
+    # Exclude background-preservation terms from the artifact aggregate.
+    arrays = {
+        column_name: np.asarray(
+            [_safe_float(row.get(column_name, float("nan"))) for row in rows],
+            dtype=np.float64,
+        )
+        for column_name in columns.aggregate()
+    }
     return {
-        column_name: compute_zscore(arrays[column_name])
-        for column_name in columns.ordered()
+        column_name: compute_zscore(arrays[column_name]) for column_name in columns.aggregate()
     }
 
 
@@ -89,20 +99,18 @@ def compute_artifact_score(
     Compute the aggregate artifact score.
 
     Formula:
-        score = z(niqe) + z(brisque) + z(lpips_bg) + z(gmsd_bg) - z(musiq)
+        score = z(niqe) + z(brisque) - z(musiq)
     """
-    # Apply the recommended weighted sum with MUSIQ reversed in sign.
+    # Use only no-reference IQA terms so the score measures artifacts, not leakage.
     components = compute_artifact_components(rows=rows, columns=columns)
     score = (
         components[columns.niqe]
         + components[columns.brisque]
-        + components[columns.lpips_bg]
-        + components[columns.gmsd_bg]
         - components[columns.musiq]
     )
 
     invalid = np.zeros_like(score, dtype=bool)
-    for column_name in columns.ordered():
+    for column_name in columns.aggregate():
         invalid |= ~np.isfinite(components[column_name])
     score[invalid] = np.nan
     return score
@@ -128,7 +136,7 @@ def add_artifact_score_to_rows(
         )
 
         if include_components:
-            for column_name in columns.ordered():
+            for column_name in columns.aggregate():
                 z_value = components[column_name][index]
                 updated_row[f"z_{column_name}"] = (
                     float(z_value) if np.isfinite(z_value) else "nan"

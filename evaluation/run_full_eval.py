@@ -213,6 +213,7 @@ BLUR_METRICS = [
     "cpbd",
 ]
 
+# Keep bg-preservation terms in the CSV even though artifact_score excludes them.
 ARTIFACT_COMPONENT_METRICS = [
     "niqe",
     "brisque",
