@@ -310,7 +310,26 @@ def call_edit_image(
             scale_schedule=scale_schedule,
             freeze_background_until=edit_cfg.get("freeze_background_until", None),
         )
-    elif method in ("sfde", "csas", "dcre", "isrr", "pmc_mpt"):
+    elif method == "dcre":
+        return editor.edit_image(
+            image=image,
+            source_prompt=source_prompt,
+            target_prompt=target_prompt,
+            cfg=edit_cfg.cfg,
+            tau=edit_cfg.tau,
+            top_k=edit_cfg.top_k,
+            top_p=edit_cfg.top_p,
+            gamma=edit_cfg.gamma,
+            negative_prompt=edit_cfg.get("negative_prompt", ""),
+            seed=cfg.runtime.seed,
+            scale_schedule=scale_schedule,
+            gt_mask=gt_mask,
+            return_intermediates=return_intermediates,
+            gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
+            gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
+            gt_mask_blur_sigma=edit_cfg.get("gt_mask_blur_sigma", None),
+        )
+    elif method in ("sfde", "csas", "isrr", "pmc_mpt"):
         return editor.edit_image(
             image=image,
             source_prompt=source_prompt,
