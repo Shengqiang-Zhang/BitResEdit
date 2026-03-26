@@ -48,8 +48,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
-import matplotlib
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
@@ -87,11 +85,10 @@ from evaluation.metrics_calculator import (
     calculate_metric,
     mask_decode,
 )
+from evaluation.utils import generate_html_report, save_comparison_figures
 
 # Only used inside worker processes (deferred import to avoid CUDA init in main)
 # from AREdit.utils import get_scale_schedule_from_resolution, load_image, save_image
-
-matplotlib.use("Agg")  # non-interactive backend
 
 
 # ---------------------------------------------------------------------------
@@ -178,10 +175,7 @@ def _monitor_workers(
         TimeElapsedColumn(),
         TimeRemainingColumn(),
     ) as progress:
-        tasks = [
-            progress.add_task(label, total=total)
-            for label, total in zip(labels, totals)
-        ]
+        tasks = [progress.add_task(label, total=total) for label, total in zip(labels, totals)]
         while not all(r.ready() for r in async_results):
             for i, counter in enumerate(counters):
                 progress.update(tasks[i], completed=counter.value)
@@ -270,9 +264,7 @@ def sample_examples(
         for i, cat in enumerate(cats):
             # Distribute remaining evenly across remaining categories
             per_cat = remaining // (len(cats) - i)
-            chosen = rng.choice(
-                by_cat[cat], size=min(per_cat, len(by_cat[cat])), replace=False
-            ).tolist()
+            chosen = rng.choice(by_cat[cat], size=min(per_cat, len(by_cat[cat])), replace=False).tolist()
             sampled_keys.extend(chosen)
             remaining -= len(chosen)
 
@@ -289,10 +281,7 @@ def sample_examples(
             f,
             indent=2,
         )
-    print(
-        f"[Sampling] Sampled {len(sampled_keys)} keys (seed={seed}), saved to"
-        f" {cache_path}"
-    )
+    print(f"[Sampling] Sampled {len(sampled_keys)} keys (seed={seed}), saved to {cache_path}")
 
     return {k: annotation_file[k] for k in sampled_keys}
 
@@ -325,9 +314,7 @@ def _build_hydra_cfg(
     edit_cfg = OmegaConf.load(conf_dir / "edit" / "default.yaml")
     logging_cfg = OmegaConf.load(conf_dir / "logging" / "default.yaml")
 
-    cfg = OmegaConf.merge(
-        base, {"model": model_cfg, "edit": edit_cfg, "logging": logging_cfg}
-    )
+    cfg = OmegaConf.merge(base, {"model": model_cfg, "edit": edit_cfg, "logging": logging_cfg})
     cfg.method = method
     cfg.runtime.device = device
     # Disable wandb entirely
@@ -404,16 +391,12 @@ def worker_inference(
 
         try:
             src_image_path = data_path / "annotation_images" / image_path
-            image = load_image(
-                str(src_image_path), size=cfg.runtime.size, device=cfg.runtime.device
-            )
+            image = load_image(str(src_image_path), size=cfg.runtime.size, device=cfg.runtime.device)
 
             start_time = time.time()
 
             _, _, img_h, img_w = image.shape
-            scale_schedule = get_scale_schedule_from_resolution(
-                img_h, img_w, pn=cfg.runtime.pn
-            )
+            scale_schedule = get_scale_schedule_from_resolution(img_h, img_w, pn=cfg.runtime.pn)
             scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
 
             # Load GT mask if mask data exists
@@ -458,19 +441,12 @@ def worker_inference(
                 from torchvision.utils import save_image as tv_save_image
 
                 # Use the image_path stem as key dir (mirror dir structure)
-                scale_dir = (
-                    output_path
-                    / "scale_images"
-                    / Path(image_path).parent
-                    / Path(image_path).stem
-                )
+                scale_dir = output_path / "scale_images" / Path(image_path).parent / Path(image_path).stem
                 scale_dir.mkdir(parents=True, exist_ok=True)
 
                 # Source per-scale images from cache
                 if hasattr(editor, "cache") and editor.cache is not None:
-                    _, src_scale_imgs = editor.reconstruct_from_source_cache(
-                        editor.cache
-                    )
+                    _, src_scale_imgs = editor.reconstruct_from_source_cache(editor.cache)
                     for si, simg in enumerate(src_scale_imgs):
                         tv_save_image(simg, str(scale_dir / f"src_scale_{si}.png"))
 
@@ -480,9 +456,7 @@ def worker_inference(
                     for si, eimg in enumerate(edit_scale_imgs):
                         tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
                 elif intermediates is not None and "final_indices" in intermediates:
-                    edit_scale_imgs = editor.check_edited_images(
-                        intermediates, scale_schedule
-                    )
+                    edit_scale_imgs = editor.check_edited_images(intermediates, scale_schedule)
                     for si, eimg in enumerate(edit_scale_imgs):
                         tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
 
@@ -615,10 +589,7 @@ def run_inference(
         launched_gpus = [wa[0] for wa in worker_args]
         gpu_counts = Counter(launched_gpus)
         dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
-        print(
-            f"\n[Inference] Distributing {N} images across"
-            f" {len(worker_args)} workers ({dist_str})"
-        )
+        print(f"\n[Inference] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
         counters = [manager.Value("i", 0) for _ in worker_args]
@@ -742,11 +713,7 @@ def worker_evaluate(
                     )
                     # calculate_metric may return ndarray; convert to scalar
                     if isinstance(value, np.ndarray):
-                        value = (
-                            float(value.item())
-                            if value.size == 1
-                            else float(value.mean())
-                        )
+                        value = float(value.item()) if value.size == 1 else float(value.mean())
                     row[metric_name] = value
 
                 # --- Blur metrics on *edited* image ---
@@ -758,20 +725,8 @@ def worker_evaluate(
 
             # --- Artifact score component metrics ---
             # Convert images to tensors for pyiqa [B, C, H, W] in [0, 1]
-            tgt_tensor = (
-                torch.from_numpy(np.array(tgt_img))
-                .permute(2, 0, 1)
-                .unsqueeze(0)
-                .float()
-                / 255.0
-            ).to(device)
-            src_tensor = (
-                torch.from_numpy(np.array(src_img))
-                .permute(2, 0, 1)
-                .unsqueeze(0)
-                .float()
-                / 255.0
-            ).to(device)
+            tgt_tensor = (torch.from_numpy(np.array(tgt_img)).permute(2, 0, 1).unsqueeze(0).float() / 255.0).to(device)
+            src_tensor = (torch.from_numpy(np.array(src_img)).permute(2, 0, 1).unsqueeze(0).float() / 255.0).to(device)
 
             # No-reference metrics on edited image
             row["niqe"] = float(iqa_niqe(tgt_tensor).item())
@@ -783,9 +738,7 @@ def worker_evaluate(
 
             # GMSD_bg: GMSD on background (unedited) region
             # Mask background pixels in both images (set edited region to match)
-            mask_tensor = (
-                torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float().to(device)
-            )
+            mask_tensor = torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float().to(device)
             # Expand mask to 3 channels
             mask_3ch_tensor = mask_tensor.expand_as(src_tensor)
             # Replace edited region with source pixels so GMSD only measures bg
@@ -873,10 +826,7 @@ def evaluate_all(
         launched_gpus = [wa[0] for wa in worker_args]
         gpu_counts = Counter(launched_gpus)
         dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
-        print(
-            f"\n[Evaluation] Distributing {N} images across"
-            f" {len(worker_args)} workers ({dist_str})"
-        )
+        print(f"\n[Evaluation] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
         counters = [manager.Value("i", 0) for _ in worker_args]
@@ -911,256 +861,6 @@ def evaluate_all(
 
 
 # ===================================================================
-# Comparison figures
-# ===================================================================
-
-
-def create_comparison_figure(
-    src_scale_images: List[Image.Image],
-    edit_scale_images: List[Image.Image],
-    key: str,
-    source_prompt: str,
-    target_prompt: str,
-    save_path: Path,
-    change_ratios: Optional[List[float]] = None,
-    row_metrics: Optional[Dict[str, Any]] = None,
-    scale_info: Optional[List[dict]] = None,
-) -> None:
-    """Create and save a scale-by-scale comparison figure.
-
-    Layout: N rows (one per scale) × 2 columns (original | edited).
-    Source images are reconstructed from cache at each scale.
-    Edited images are reconstructed from intermediates at each scale.
-    """
-    n_scales = len(src_scale_images)
-    fig, axes = plt.subplots(n_scales, 2, figsize=(8, 3.5 * n_scales))
-
-    # Handle single-scale edge case
-    if n_scales == 1:
-        axes = axes.reshape(1, 2)
-
-    for row in range(n_scales):
-        src_img = src_scale_images[row]
-        edit_img = edit_scale_images[row]
-        # Use actual pixel dimensions from the PIL image
-        sw, sh = src_img.size  # PIL returns (width, height)
-
-        # Build resolution string from scale_info if available, else from image
-        if scale_info is not None and row < len(scale_info):
-            res_str = scale_info[row].get("resolution", f"{sh}×{sw}")
-        else:
-            res_str = f"{sh}×{sw}"
-
-        axes[row, 0].imshow(src_img)
-        axes[row, 0].set_title(f"Original — Scale {row} ({res_str})", fontsize=9)
-        axes[row, 0].axis("off")
-
-        # Build edited title with change ratio and method-specific info
-        edit_title = f"Edited — Scale {row} ({res_str})"
-        if change_ratios is not None and row < len(change_ratios):
-            edit_title += f", Δ={change_ratios[row] * 100:.1f}%"
-
-        # Append method-specific extras from scale_info
-        if scale_info is not None and row < len(scale_info):
-            info = scale_info[row]
-            extras = []
-            if "band" in info:
-                extras.append(f"band={info['band']}")
-            if "gate_mean" in info:
-                extras.append(f"gate={info['gate_mean'] * 100:.1f}%")
-            if "tag" in info:
-                extras.append(info["tag"])
-            if "consensus_edit_ratio" in info:
-                extras.append(f"consensus Δ={info['consensus_edit_ratio'] * 100:.1f}%")
-            if "avg_consensus" in info:
-                extras.append(f"avg_cons={info['avg_consensus']:.3f}")
-            if extras:
-                edit_title += f" [{', '.join(extras)}]"
-
-        axes[row, 1].imshow(edit_img)
-        axes[row, 1].set_title(edit_title, fontsize=9)
-        axes[row, 1].axis("off")
-
-    # Title — wrap long prompts so they are fully visible
-    import textwrap
-
-    wrap_width = 100  # characters per line for prompt wrapping
-    src_wrapped = textwrap.fill(f"Src: {source_prompt}", width=wrap_width)
-    tgt_wrapped = textwrap.fill(f"Tgt: {target_prompt}", width=wrap_width)
-
-    title_lines = [f"Key: {key}", src_wrapped, tgt_wrapped]
-
-    if row_metrics:
-        # Short display names so the metrics line fits in one row
-        short_names = {
-            "clip_similarity_target_image": "CLIP_tgt",
-            "clip_similarity_target_image_edit_part": "CLIP_tgt_edit",
-            "artifact_score": "artifact",
-        }
-        metric_strs = []
-        for m in [
-            "clip_similarity_target_image",
-            "clip_similarity_target_image_edit_part",
-            "artifact_score",
-        ]:
-            v = row_metrics.get(m)
-            if v is not None and v != "nan":
-                label = short_names.get(m, m)
-                metric_strs.append(f"{label}: {float(v):.4f}")
-        if metric_strs:
-            title_lines.append(" | ".join(metric_strs))
-
-    title_text = "\n".join(title_lines)
-    n_title_lines = title_text.count("\n") + 1
-    # Reserve more top space when the title has many lines
-    top_margin = max(0.88, 1.0 - 0.02 * n_title_lines)
-
-    fig.suptitle(title_text, fontsize=8, y=0.99, va="top")
-    fig.tight_layout(rect=[0, 0, 1, top_margin])
-
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(save_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
-
-def _generate_one_figure(args: Tuple) -> Optional[str]:
-    """Worker function to generate a single comparison figure.
-
-    Returns the key on success, or None on failure.
-    """
-    (
-        key,
-        image_path,
-        original_prompt,
-        editing_prompt,
-        output_images_dir_str,
-        comparisons_dir_str,
-        row_metrics,
-    ) = args
-
-    output_images_dir = Path(output_images_dir_str)
-    comparisons_dir = Path(comparisons_dir_str)
-
-    # Load per-scale images from saved directory
-    scale_dir = (
-        output_images_dir
-        / "scale_images"
-        / Path(image_path).parent
-        / Path(image_path).stem
-    )
-
-    # Auto-detect number of scales from saved files
-    src_scale_images = []
-    edit_scale_images = []
-    si = 0
-    while True:
-        src_scale_path = scale_dir / f"src_scale_{si}.png"
-        edit_scale_path = scale_dir / f"edit_scale_{si}.png"
-        if not src_scale_path.exists() or not edit_scale_path.exists():
-            break
-        src_scale_images.append(Image.open(src_scale_path).convert("RGB"))
-        edit_scale_images.append(Image.open(edit_scale_path).convert("RGB"))
-        si += 1
-
-    if si == 0:
-        has_any_src = any(scale_dir.glob("src_scale_*.png"))
-        has_any_edit = any(scale_dir.glob("edit_scale_*.png"))
-        missing_desc = "edited" if has_any_src and not has_any_edit else "source and edited"
-        raise RuntimeError(
-            f"Missing per-scale images for key {key} in {scale_dir}. "
-            f"Could not find the required {missing_desc} per-scale PNGs. "
-            "Please delete existing edited images and re-run inference "
-            "to generate per-scale reconstructions."
-        )
-
-    # Load change ratios if available
-    change_ratios = None
-    ratios_path = scale_dir / "change_ratios.json"
-    if ratios_path.exists():
-        with open(ratios_path) as f:
-            change_ratios = json.load(f)
-
-    # Load scale info if available
-    scale_info = None
-    info_path = scale_dir / "scale_info.json"
-    if info_path.exists():
-        with open(info_path) as f:
-            scale_info = json.load(f)
-
-    # Mirror directory structure in comparisons
-    save_path = comparisons_dir / Path(image_path).with_suffix(".png")
-
-    create_comparison_figure(
-        src_scale_images=src_scale_images,
-        edit_scale_images=edit_scale_images,
-        key=key,
-        source_prompt=original_prompt,
-        target_prompt=editing_prompt,
-        save_path=save_path,
-        change_ratios=change_ratios,
-        row_metrics=row_metrics,
-        scale_info=scale_info,
-    )
-    return key
-
-
-def save_comparison_figures(
-    items: Dict[str, Any],
-    data_path: Path,
-    output_images_dir: Path,
-    comparisons_dir: Path,
-    metrics_rows: List[Dict[str, Any]],
-    image_size: int = 512,
-) -> None:
-    """Generate comparison figures using per-scale reconstructed images (parallel)."""
-    print("\n[Comparisons] Generating scale-by-scale comparison figures...")
-
-    # Build lookup for metric rows
-    metrics_by_key = {r["file_id"]: r for r in metrics_rows}
-
-    # Prepare tasks
-    tasks = []
-    for key, item in items.items():
-        image_path = item["image_path"]
-        tgt_path = output_images_dir / image_path
-        if not tgt_path.exists():
-            continue
-
-        original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
-        editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
-
-        tasks.append(
-            (
-                key,
-                image_path,
-                original_prompt,
-                editing_prompt,
-                str(output_images_dir),
-                str(comparisons_dir),
-                metrics_by_key.get(key),
-            )
-        )
-
-    if not tasks:
-        print("[Comparisons] No figures to generate.")
-        return
-
-    n_workers = max(1, min(mp.cpu_count() // 5 * 4, len(tasks)))
-    print(
-        f"[Comparisons] Generating {len(tasks)} figures with"
-        f" {n_workers}/{mp.cpu_count()} workers..."
-    )
-
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-    with mp.Pool(n_workers) as pool:
-        results = pool.map(_generate_one_figure, tasks)
-
-    count = sum(1 for r in results if r is not None)
-    print(f"[Comparisons] Saved {count} comparison figures to {comparisons_dir}")
-
-
-# ===================================================================
 # Aggregation & reporting
 # ===================================================================
 
@@ -1181,21 +881,13 @@ def aggregate_results(
     for cat, cat_rows in sorted(by_cat.items()):
         summary[cat] = {}
         for m in ALL_METRICS:
-            vals = [
-                float(r[m])
-                for r in cat_rows
-                if m in r and r[m] != "nan" and np.isfinite(float(r[m]))
-            ]
+            vals = [float(r[m]) for r in cat_rows if m in r and r[m] != "nan" and np.isfinite(float(r[m]))]
             summary[cat][m] = float(np.mean(vals)) if vals else float("nan")
 
     # Overall
     summary["overall"] = {}
     for m in ALL_METRICS:
-        vals = [
-            float(r[m])
-            for r in rows
-            if m in r and r[m] != "nan" and np.isfinite(float(r[m]))
-        ]
+        vals = [float(r[m]) for r in rows if m in r and r[m] != "nan" and np.isfinite(float(r[m]))]
         summary["overall"][m] = float(np.mean(vals)) if vals else float("nan")
 
     return summary
@@ -1255,10 +947,7 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
 
         table.add_row(
             "[bold]Overall[/bold]",
-            *[
-                f"[bold]{_format(summary['overall'].get(m, float('nan')))}[/bold]"
-                for m in metrics
-            ],
+            *[f"[bold]{_format(summary['overall'].get(m, float('nan')))}[/bold]" for m in metrics],
             style="yellow",
         )
         return table
@@ -1266,9 +955,7 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
     console.print()
     console.print(_build_table("PIE-Bench Metrics (Mean)", PIE_BENCH_METRICS))
     console.print()
-    console.print(
-        _build_table("Blur & Artifact Metrics (Mean)", BLUR_METRICS + ARTIFACT_METRICS)
-    )
+    console.print(_build_table("Blur & Artifact Metrics (Mean)", BLUR_METRICS + ARTIFACT_METRICS))
 
 
 # ===================================================================
@@ -1351,8 +1038,7 @@ def parse_args() -> argparse.Namespace:
         metavar="KEY=VALUE",
         default=None,
         help=(
-            "Override edit config parameters as key=value pairs. "
-            "Example: --edit-override gamma=6 threshold=0.3 cfg=4.0"
+            "Override edit config parameters as key=value pairs. Example: --edit-override gamma=6 threshold=0.3 cfg=4.0"
         ),
     )
     parser.add_argument(
@@ -1423,9 +1109,7 @@ def run_single_method(
             try:
                 _eval_gpu_id = int(_eval_dev_str)
             except ValueError as exc:
-                raise ValueError(
-                    f"Invalid --eval-device value: {args.eval_device!r}"
-                ) from exc
+                raise ValueError(f"Invalid --eval-device value: {args.eval_device!r}") from exc
             eval_gpu_ids = [_eval_gpu_id]
             # Also set CUDA_VISIBLE_DEVICES for consistency, though workers rely on gpu_ids
             os.environ["CUDA_VISIBLE_DEVICES"] = str(_eval_gpu_id)
@@ -1444,6 +1128,14 @@ def run_single_method(
             summary = aggregate_results(metrics_rows, annotation_file)
             save_results(metrics_rows, summary, output_dir)
             print_summary_table(summary)
+            generate_html_report(
+                rows=metrics_rows,
+                summary=summary,
+                items=items,
+                data_path=data_path,
+                output_images_dir=output_images_dir,
+                output_dir=output_dir,
+            )
         else:
             print("[Evaluation] No metrics computed — no edited images found.")
     else:
@@ -1453,7 +1145,6 @@ def run_single_method(
     if not args.skip_comparisons:
         save_comparison_figures(
             items=items,
-            data_path=data_path,
             output_images_dir=output_images_dir,
             comparisons_dir=comparisons_dir,
             metrics_rows=metrics_rows,
@@ -1488,16 +1179,14 @@ def _cast_override_value(edit_cfg: Any, key: str, value_str: str) -> Any:
                 return int(value_str)
             except ValueError:
                 raise ValueError(
-                    f"Cannot cast edit override {key}={value_str!r} to int "
-                    f"(existing default is {existing!r})"
+                    f"Cannot cast edit override {key}={value_str!r} to int (existing default is {existing!r})"
                 ) from None
         if isinstance(existing, float):
             try:
                 return float(value_str)
             except ValueError:
                 raise ValueError(
-                    f"Cannot cast edit override {key}={value_str!r} to float "
-                    f"(existing default is {existing!r})"
+                    f"Cannot cast edit override {key}={value_str!r} to float (existing default is {existing!r})"
                 ) from None
         if isinstance(existing, str):
             # Keep as-is; never auto-cast strings
@@ -1597,17 +1286,12 @@ def main() -> None:
         key = args.example_key
         if key not in annotation_file:
             print(f"ERROR: Example key {key!r} not found in {mapping_path}")
-            print(
-                f"  Available keys start with: "
-                f"{', '.join(sorted(annotation_file.keys())[:5])} ..."
-            )
+            print(f"  Available keys start with: {', '.join(sorted(annotation_file.keys())[:5])} ...")
             sys.exit(1)
         items = {key: annotation_file[key]}
         print(f"Running on single example: {key}")
     else:
-        items = sample_examples(
-            annotation_file, args.num_samples, args.seed, base_output_dir
-        )
+        items = sample_examples(annotation_file, args.num_samples, args.seed, base_output_dir)
     print(f"Working with {len(items)} examples")
 
     # Run each method sequentially
