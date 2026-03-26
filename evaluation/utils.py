@@ -371,6 +371,20 @@ ARTIFACT_COMPONENT_METRICS = [
 
 ARTIFACT_METRICS = ARTIFACT_COMPONENT_METRICS + ["artifact_score"]
 
+# PIE-Bench category names
+CATEGORY_NAMES = {
+    "0": "Random",
+    "1": "Change Object",
+    "2": "Add Object",
+    "3": "Delete Object",
+    "4": "Alter Parts",
+    "5": "Change Pose",
+    "6": "Change Color",
+    "7": "Change Material",
+    "8": "Change Background",
+    "9": "Change Style",
+}
+
 
 def generate_html_report(
     rows: List[Dict[str, Any]],
@@ -510,10 +524,11 @@ def generate_html_report(
 
         section_title = "Best" if is_best else "Worst"
         section_class = "best-section" if is_best else "worst-section"
+        cat_name = CATEGORY_NAMES.get(cat, "Unknown")
 
         return f"""
         <div class="category-section {section_class}">
-            <h3>Category {html_module.escape(cat)}: {section_title} {n_examples} Examples</h3>
+            <h3>Category {html_module.escape(cat)} ({html_module.escape(cat_name)}): {section_title} {n_examples} Examples</h3>
             <div class="examples-grid">
                 {cards_html}
             </div>
@@ -532,7 +547,8 @@ def generate_html_report(
 
         # Data rows for each category
         for cat in cats:
-            row_cells = f"<td class='cat-cell'>Cat {html_module.escape(cat)}</td>"
+            cat_name = CATEGORY_NAMES.get(cat, "Unknown")
+            row_cells = f"<td class='cat-cell'>Cat {html_module.escape(cat)} ({html_module.escape(cat_name)})</td>"
             for m in PIE_BENCH_METRICS:
                 val = summary.get(cat, {}).get(m, float("nan"))
                 row_cells += f"<td>{_format_val(val)}</td>"
@@ -562,7 +578,8 @@ def generate_html_report(
             header_cells += f"<th>{html_module.escape(m)}</th>"
 
         for cat in cats:
-            row_cells = f"<td class='cat-cell'>Cat {html_module.escape(cat)}</td>"
+            cat_name = CATEGORY_NAMES.get(cat, "Unknown")
+            row_cells = f"<td class='cat-cell'>Cat {html_module.escape(cat)} ({html_module.escape(cat_name)})</td>"
             for m in metrics:
                 val = summary.get(cat, {}).get(m, float("nan"))
                 row_cells += f"<td>{_format_val(val)}</td>"
