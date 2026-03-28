@@ -188,8 +188,7 @@ def _monitor_workers(
         pending = _pending_worker_summaries(async_results, counters, totals, labels)
         pending_text = ", ".join(pending) if pending else "none"
         raise TimeoutError(
-            f"[{phase_label}] Timeout after {elapsed:.1f}s while waiting for {stage}. "
-            f"Pending workers: {pending_text}"
+            f"[{phase_label}] Timeout after {elapsed:.1f}s while waiting for {stage}. Pending workers: {pending_text}"
         )
 
     num_workers = len(async_results)
@@ -237,8 +236,7 @@ def _monitor_workers(
             pending = _pending_worker_summaries(async_results, counters, totals, labels)
             pending_text = ", ".join(pending) if pending else "none"
             raise TimeoutError(
-                f"[{phase_label}] Timeout while collecting worker results. "
-                f"Pending workers: {pending_text}"
+                f"[{phase_label}] Timeout while collecting worker results. Pending workers: {pending_text}"
             )
         collected.append(result.get(timeout=remaining))
     return collected
@@ -1135,11 +1133,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--worker-timeout-s",
         type=float,
-        default=None,
+        default=180.0,
         help=(
             "Timeout in seconds for each multiprocessing stage (worker "
             "loading/progress/result collection). If exceeded, pending "
-            "workers are reported and the run fails fast. Default: disabled."
+            "workers are reported and the run fails fast. Default: 180."
         ),
     )
     parser.add_argument(
