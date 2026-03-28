@@ -679,17 +679,16 @@ def run_inference(
                     print(str(exc))
                     pool.terminate()
                     raise
+            total_proc = sum(r[0] for r in results)
+            total_skip = sum(r[1] for r in results)
+            total_fail = sum(r[2] for r in results)
+            total_t = sum(r[3] for r in results)
+            print(
+                f"\n[Inference] Summary: {total_proc} processed, {total_skip} skipped, "
+                f"{total_fail} failed, {total_t:.1f}s total"
+            )
         finally:
             manager.shutdown()
-
-        total_proc = sum(r[0] for r in results)
-        total_skip = sum(r[1] for r in results)
-        total_fail = sum(r[2] for r in results)
-        total_t = sum(r[3] for r in results)
-        print(
-            f"\n[Inference] Summary: {total_proc} processed, {total_skip} skipped, "
-            f"{total_fail} failed, {total_t:.1f}s total"
-        )
 
 
 # ===================================================================
@@ -929,11 +928,11 @@ def evaluate_all(
                     print(str(exc))
                     pool.terminate()
                     raise
+            rows = []
+            for r in results:
+                rows.extend(r)
         finally:
             manager.shutdown()
-        rows = []
-        for r in results:
-            rows.extend(r)
 
     print(f"\n[Evaluation] Computed metrics for {len(rows)}/{len(items)} images")
 
