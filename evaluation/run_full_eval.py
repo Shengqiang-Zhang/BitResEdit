@@ -141,6 +141,24 @@ class _ProgressTracker:
             self._progress.stop()
 
 
+def _pending_worker_summaries(
+    async_results: list,
+    counters: list,
+    totals: List[int],
+    labels: List[str],
+) -> List[str]:
+    """Return concise per-worker progress strings for workers still running."""
+    pending: List[str] = []
+    for i, result in enumerate(async_results):
+        if result.ready():
+            continue
+        label = labels[i] if i < len(labels) else f"Worker {i + 1}"
+        total = totals[i] if i < len(totals) else 0
+        completed = counters[i].value if i < len(counters) else 0
+        pending.append(f"{label}={completed}/{total}")
+    return pending
+
+
 def _monitor_workers(
     async_results: list,
     counters: list,
@@ -148,22 +166,43 @@ def _monitor_workers(
     labels: List[str],
     ready_counter=None,
     poll_interval: float = 0.5,
+    timeout_seconds: Optional[float] = None,
+    phase_label: str = "worker phase",
 ) -> list:
     """Display a unified rich Progress with one task per worker.
 
     If *ready_counter* is provided, wait for all workers to signal readiness
     (e.g. after model loading) before showing the progress bars so that model-
     loading messages are not obscured.
+
+    If *timeout_seconds* is set, each waiting stage is bounded; if exceeded,
+    a TimeoutError is raised with the currently pending workers.
     """
+
+    def _check_timeout(start_time: float, stage: str) -> None:
+        if timeout_seconds is None:
+            return
+        elapsed = time.monotonic() - start_time
+        if elapsed <= timeout_seconds:
+            return
+        pending = _pending_worker_summaries(async_results, counters, totals, labels)
+        pending_text = ", ".join(pending) if pending else "none"
+        raise TimeoutError(
+            f"[{phase_label}] Timeout after {elapsed:.1f}s while waiting for {stage}. "
+            f"Pending workers: {pending_text}"
+        )
+
     num_workers = len(async_results)
     if ready_counter is not None:
         print(f"[Progress] Waiting for {num_workers} workers to finish loading...")
+        ready_start = time.monotonic()
         while ready_counter.value < num_workers:
             # Check if any worker crashed during loading
             if any(r.ready() for r in async_results):
                 for r in async_results:
                     if r.ready():
                         r.get()  # raises if worker failed
+            _check_timeout(ready_start, "workers to finish loading")
             time.sleep(poll_interval)
         print(f"[Progress] All {num_workers} workers ready. Starting progress bars.")
 
@@ -176,14 +215,33 @@ def _monitor_workers(
         TimeRemainingColumn(),
     ) as progress:
         tasks = [progress.add_task(label, total=total) for label, total in zip(labels, totals)]
+        progress_start = time.monotonic()
         while not all(r.ready() for r in async_results):
             for i, counter in enumerate(counters):
                 progress.update(tasks[i], completed=counter.value)
+            _check_timeout(progress_start, "workers to complete")
             time.sleep(poll_interval)
         # Final update
         for i, counter in enumerate(counters):
             progress.update(tasks[i], completed=counter.value)
-    return [r.get() for r in async_results]
+
+    if timeout_seconds is None:
+        return [r.get() for r in async_results]
+
+    collect_start = time.monotonic()
+    collected = []
+    for i, result in enumerate(async_results):
+        elapsed = time.monotonic() - collect_start
+        remaining = timeout_seconds - elapsed
+        if remaining <= 0:
+            pending = _pending_worker_summaries(async_results, counters, totals, labels)
+            pending_text = ", ".join(pending) if pending else "none"
+            raise TimeoutError(
+                f"[{phase_label}] Timeout while collecting worker results. "
+                f"Pending workers: {pending_text}"
+            )
+        collected.append(result.get(timeout=remaining))
+    return collected
 
 
 # ---------------------------------------------------------------------------
@@ -543,13 +601,15 @@ def run_inference(
     output_images_dir: Path,
     edit_overrides: Optional[Dict[str, Any]] = None,
     num_workers: Optional[int] = None,
+    worker_timeout_s: Optional[float] = None,
 ) -> None:
     """Dispatch inference across GPUs.
 
     When *num_workers* is given, that many worker processes are spawned
     and distributed across *gpu_ids* (higher-indexed GPUs get more
     workers when the split is uneven).  Default (None) spawns one worker
-    per GPU.
+    per GPU.  If *worker_timeout_s* is set, waiting for worker readiness /
+    completion is bounded and fails fast on timeout.
     """
     items_list = list(items.items())
 
@@ -606,13 +666,20 @@ def run_inference(
                 pool.apply_async(worker_inference, (*wa, counter, ready_counter))
                 for wa, counter in zip(worker_args, counters)
             ]
-            results = _monitor_workers(
-                async_results,
-                counters,
-                totals,
-                labels,
-                ready_counter=ready_counter,
-            )
+            try:
+                results = _monitor_workers(
+                    async_results,
+                    counters,
+                    totals,
+                    labels,
+                    ready_counter=ready_counter,
+                    timeout_seconds=worker_timeout_s,
+                    phase_label="Inference",
+                )
+            except TimeoutError as exc:
+                print(str(exc))
+                pool.terminate()
+                raise
 
         total_proc = sum(r[0] for r in results)
         total_skip = sum(r[1] for r in results)
@@ -771,13 +838,16 @@ def evaluate_all(
     gpu_ids: List[int],
     image_size: int = 512,
     num_workers: Optional[int] = None,
+    worker_timeout_s: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Compute PIE-Bench + blur + artifact metrics for every image.
 
     Dispatches evaluation across *gpu_ids* in parallel.  When *num_workers*
     is given, that many worker processes are spawned and distributed across
     *gpu_ids* (higher-indexed GPUs get more workers when the split is
-    uneven).  Default (None) spawns one worker per GPU.
+    uneven).  Default (None) spawns one worker per GPU.  If
+    *worker_timeout_s* is set, waiting for worker readiness / completion is
+    bounded and fails fast on timeout.
     """
     print("\n" + "=" * 70)
     print("Evaluating edited images...")
@@ -843,13 +913,20 @@ def evaluate_all(
                 pool.apply_async(worker_evaluate, (*wa, counter, ready_counter))
                 for wa, counter in zip(worker_args, counters)
             ]
-            results = _monitor_workers(
-                async_results,
-                counters,
-                totals,
-                labels,
-                ready_counter=ready_counter,
-            )
+            try:
+                results = _monitor_workers(
+                    async_results,
+                    counters,
+                    totals,
+                    labels,
+                    ready_counter=ready_counter,
+                    timeout_seconds=worker_timeout_s,
+                    phase_label="Evaluation",
+                )
+            except TimeoutError as exc:
+                print(str(exc))
+                pool.terminate()
+                raise
         rows = []
         for r in results:
             rows.extend(r)
@@ -1056,6 +1133,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--worker-timeout-s",
+        type=float,
+        default=None,
+        help=(
+            "Timeout in seconds for each multiprocessing stage (worker "
+            "loading/progress/result collection). If exceeded, pending "
+            "workers are reported and the run fails fast. Default: disabled."
+        ),
+    )
+    parser.add_argument(
         "--example-key",
         type=str,
         default=None,
@@ -1098,6 +1185,7 @@ def run_single_method(
             output_images_dir=output_images_dir,
             edit_overrides=getattr(args, "_edit_overrides_dict", None),
             num_workers=num_workers,
+            worker_timeout_s=args.worker_timeout_s,
         )
     else:
         print("\n[Inference] Skipped (--skip-inference)")
@@ -1127,6 +1215,7 @@ def run_single_method(
             output_images_dir=output_images_dir,
             gpu_ids=eval_gpu_ids,
             num_workers=num_workers,
+            worker_timeout_s=args.worker_timeout_s,
         )
 
         if metrics_rows:
@@ -1244,6 +1333,10 @@ def _parse_edit_overrides(
 def main() -> None:
     args = parse_args()
 
+    if args.worker_timeout_s is not None and args.worker_timeout_s <= 0:
+        print("ERROR: --worker-timeout-s must be > 0 when provided")
+        sys.exit(1)
+
     # Parse edit overrides from CLI
     edit_overrides = _parse_edit_overrides(args.edit_override)
     args._edit_overrides_dict = edit_overrides  # noqa: SLF001
@@ -1272,6 +1365,7 @@ def main() -> None:
     print(f"  Samples:    {args.num_samples or 'all'}")
     print(f"  Seed:       {args.seed}")
     print(f"  Skip infer: {args.skip_inference}")
+    print(f"  Worker timeout (s): {args.worker_timeout_s if args.worker_timeout_s is not None else 'disabled'}")
     if edit_overrides:
         print(f"  Edit overrides: {edit_overrides}")
     print("=" * 70)
