@@ -363,6 +363,7 @@ def worker_inference(
 
     data_path = Path(data_path_str)
     output_path = Path(output_path_str)
+    save_scale_images = os.environ.get("RUN_FULL_EVAL_SKIP_COMPARISONS") != "1"
 
     processed = 0
     skipped = 0
@@ -435,6 +436,9 @@ def worker_inference(
             save_image(edited_image, str(output_image_path))
             processed += 1
             tracker.advance()
+
+            if not save_scale_images:
+                continue
 
             # Save per-scale reconstructed images
             try:
@@ -1084,6 +1088,7 @@ def run_single_method(
 
     # ---- Phase 1: Inference ----
     if not args.skip_inference:
+        os.environ["RUN_FULL_EVAL_SKIP_COMPARISONS"] = "1" if args.skip_comparisons else "0"
         output_images_dir.mkdir(parents=True, exist_ok=True)
         run_inference(
             method=method,
