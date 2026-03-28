@@ -1050,6 +1050,32 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
 VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "isrr", "pmc_mpt"}
 
 
+def _completed_evaluation_artifacts(output_dir: Path) -> Dict[str, Path]:
+    """Return the artifact paths that indicate a completed evaluation run."""
+    return {
+        "summary_json": output_dir / "summary.json",
+        "html_report": output_dir / "evaluation_report.html",
+    }
+
+
+def _should_skip_existing_evaluation(output_dir: Path) -> bool:
+    """Check if a full evaluation already exists in *output_dir*."""
+    if not output_dir.exists():
+        return False
+
+    artifacts = _completed_evaluation_artifacts(output_dir)
+    has_all_artifacts = all(path.exists() for path in artifacts.values())
+    if not has_all_artifacts:
+        return False
+
+    print("\n[Skip] Existing evaluation artifacts detected. Skipping this run:")
+    print(f"  Output directory: {output_dir}")
+    print(f"  Summary metrics:  {artifacts['summary_json']}")
+    print(f"  HTML report:      {artifacts['html_report']}")
+    print("  Reminder: delete these files (or change --output-dir) to re-run evaluation.")
+    return True
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Comprehensive PIE-Bench evaluation script",
@@ -1175,6 +1201,9 @@ def run_single_method(
     print(f"Running method: {method.upper()}")
     print(f"  Output: {output_dir}")
     print("=" * 70)
+
+    if _should_skip_existing_evaluation(output_dir):
+        return
 
     # ---- Phase 1: Inference ----
     if not args.skip_inference:
