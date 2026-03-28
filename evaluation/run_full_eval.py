@@ -654,30 +654,33 @@ def run_inference(
         print(f"\n[Inference] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
-        counters = [manager.Value("i", 0) for _ in worker_args]
-        ready_counter = manager.Value("i", 0)
-        totals = [len(wa[1]) for wa in worker_args]
-        labels = [f"Worker {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
+        try:
+            counters = [manager.Value("i", 0) for _ in worker_args]
+            ready_counter = manager.Value("i", 0)
+            totals = [len(wa[1]) for wa in worker_args]
+            labels = [f"Worker {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
 
-        with ctx.Pool(processes=len(worker_args)) as pool:
-            async_results = [
-                pool.apply_async(worker_inference, (*wa, counter, ready_counter))
-                for wa, counter in zip(worker_args, counters)
-            ]
-            try:
-                results = _monitor_workers(
-                    async_results,
-                    counters,
-                    totals,
-                    labels,
-                    ready_counter=ready_counter,
-                    timeout_seconds=worker_timeout_s,
-                    phase_label="Inference",
-                )
-            except TimeoutError as exc:
-                print(str(exc))
-                pool.terminate()
-                raise
+            with ctx.Pool(processes=len(worker_args)) as pool:
+                async_results = [
+                    pool.apply_async(worker_inference, (*wa, counter, ready_counter))
+                    for wa, counter in zip(worker_args, counters)
+                ]
+                try:
+                    results = _monitor_workers(
+                        async_results,
+                        counters,
+                        totals,
+                        labels,
+                        ready_counter=ready_counter,
+                        timeout_seconds=worker_timeout_s,
+                        phase_label="Inference",
+                    )
+                except TimeoutError as exc:
+                    print(str(exc))
+                    pool.terminate()
+                    raise
+        finally:
+            manager.shutdown()
 
         total_proc = sum(r[0] for r in results)
         total_skip = sum(r[1] for r in results)
@@ -901,30 +904,33 @@ def evaluate_all(
         print(f"\n[Evaluation] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
-        counters = [manager.Value("i", 0) for _ in worker_args]
-        ready_counter = manager.Value("i", 0)
-        totals = [len(wa[1]) for wa in worker_args]
-        labels = [f"Eval {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
+        try:
+            counters = [manager.Value("i", 0) for _ in worker_args]
+            ready_counter = manager.Value("i", 0)
+            totals = [len(wa[1]) for wa in worker_args]
+            labels = [f"Eval {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
 
-        with ctx.Pool(processes=len(worker_args)) as pool:
-            async_results = [
-                pool.apply_async(worker_evaluate, (*wa, counter, ready_counter))
-                for wa, counter in zip(worker_args, counters)
-            ]
-            try:
-                results = _monitor_workers(
-                    async_results,
-                    counters,
-                    totals,
-                    labels,
-                    ready_counter=ready_counter,
-                    timeout_seconds=worker_timeout_s,
-                    phase_label="Evaluation",
-                )
-            except TimeoutError as exc:
-                print(str(exc))
-                pool.terminate()
-                raise
+            with ctx.Pool(processes=len(worker_args)) as pool:
+                async_results = [
+                    pool.apply_async(worker_evaluate, (*wa, counter, ready_counter))
+                    for wa, counter in zip(worker_args, counters)
+                ]
+                try:
+                    results = _monitor_workers(
+                        async_results,
+                        counters,
+                        totals,
+                        labels,
+                        ready_counter=ready_counter,
+                        timeout_seconds=worker_timeout_s,
+                        phase_label="Evaluation",
+                    )
+                except TimeoutError as exc:
+                    print(str(exc))
+                    pool.terminate()
+                    raise
+        finally:
+            manager.shutdown()
         rows = []
         for r in results:
             rows.extend(r)
