@@ -203,6 +203,10 @@ def create_editor(
             elastic_gating_min_gate_coarse=dcre_cfg.get("elastic_gating_min_gate_coarse", 0.0),
             elastic_gating_coarse_cutoff=dcre_cfg.get("elastic_gating_coarse_cutoff", 2),
             elastic_gating_partial_freeze_scale=dcre_cfg.get("elastic_gating_partial_freeze_scale", 0.0),
+            elastic_tgt_mask_method=dcre_cfg.get("elastic_tgt_mask_method", "sigmoid"),
+            elastic_tgt_mask_blur_kernel=dcre_cfg.get("elastic_tgt_mask_blur_kernel", 0),
+            elastic_tgt_mask_blur_sigma=dcre_cfg.get("elastic_tgt_mask_blur_sigma", 0.0),
+            elastic_tgt_mask_power=dcre_cfg.get("elastic_tgt_mask_power", 1.0),
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR
