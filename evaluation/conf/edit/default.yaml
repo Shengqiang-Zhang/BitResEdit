@@ -24,11 +24,10 @@ freeze_background_until: null  # Scale index until which to freeze background (n
 gate_temperature: 5.0  # Sigmoid steepness for divergence-based gating
 gate_bias: 0.0  # Bias term for divergence-based gating logits
 residual_scale: 1.0  # Global multiplier on code-space residuals
-enable_cross_attn_mask_constraint: true  # Legacy toggle for cross-attn masking
 cross_attn_mask_quantile: 0.75  # Quantile used to binarize attention maps
 cross_attn_mask_max_resolution: 64  # Max resolution for cross-attn mask capture
 cross_attn_keep_components: 1  # Number of connected components to preserve
-cross_attn_mask_mode: null  # none, per_scale, composite, or null for legacy behavior
+cross_attn_mask_mode: per_scale  # none, per_scale, or composite
 composite_blur_kernel: 5  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
 composite_blur_sigma: 2.0  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
 soft_mask_temperature: 10.0  # Sigmoid steepness for soft attention masks
