@@ -174,18 +174,10 @@ def create_editor(
             dtype=dtype,
         )
     elif method == "dcre":
-        from ResidualEdit.dcre import DCRE
+        from ResidualEdit.dcre import DCRE, DCREHyperParams
 
         dcre_cfg = cfg.edit
-        return DCRE(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-            # Forward DCRE-specific config so CLI edit overrides affect
-            # attention-guided elastic gating and mask behavior.
+        dcre_hyperparams = DCREHyperParams(
             gate_temperature=dcre_cfg.get("gate_temperature", 5.0),
             gate_bias=dcre_cfg.get("gate_bias", 0.0),
             residual_scale=dcre_cfg.get("residual_scale", 1.0),
@@ -206,6 +198,15 @@ def create_editor(
             elastic_gating_min_gate_coarse=dcre_cfg.get("elastic_gating_min_gate_coarse", 0.0),
             elastic_gating_coarse_cutoff=dcre_cfg.get("elastic_gating_coarse_cutoff", 2),
             elastic_gating_partial_freeze_scale=dcre_cfg.get("elastic_gating_partial_freeze_scale", 0.0),
+        )
+        return DCRE(
+            model=infinity,
+            vae=vae,
+            text_encoder=text_encoder,
+            text_tokenizer=text_tokenizer,
+            device=device,
+            dtype=dtype,
+            hyperparams=dcre_hyperparams,
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR
@@ -303,10 +304,9 @@ def call_edit_image(
             freeze_background_until=edit_cfg.get("freeze_background_until", None),
         )
     elif method == "dcre":
-        return editor.edit_image(
-            image=image,
-            source_prompt=source_prompt,
-            target_prompt=target_prompt,
+        from ResidualEdit.dcre import DCREEditParams
+
+        dcre_edit_params = DCREEditParams(
             cfg=edit_cfg.cfg,
             tau=edit_cfg.tau,
             top_k=edit_cfg.top_k,
@@ -315,11 +315,17 @@ def call_edit_image(
             negative_prompt=edit_cfg.get("negative_prompt", ""),
             seed=cfg.runtime.seed,
             scale_schedule=scale_schedule,
-            gt_mask=gt_mask,
             return_intermediates=return_intermediates,
+            gt_mask=gt_mask,
             gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
             gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
             gt_mask_blur_sigma=edit_cfg.get("gt_mask_blur_sigma", None),
+        )
+        return editor.edit_image(
+            image=image,
+            source_prompt=source_prompt,
+            target_prompt=target_prompt,
+            params=dcre_edit_params,
         )
     elif method in ("sfde", "csas", "isrr", "pmc_mpt"):
         return editor.edit_image(
