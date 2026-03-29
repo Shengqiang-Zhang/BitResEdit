@@ -43,7 +43,6 @@ import multiprocessing as mp
 import os
 import sys
 import time
-import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -67,10 +66,11 @@ from rich.text import Text
 
 # At the top of main(), before any work:
 logging.basicConfig(
-    level=logging.WARNING,
+    level=logging.INFO,
     format="[%(asctime)s] %(name)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Ensure project root is importable
 # ---------------------------------------------------------------------------
@@ -193,7 +193,7 @@ def _monitor_workers(
 
     num_workers = len(async_results)
     if ready_counter is not None:
-        print(f"[Progress] Waiting for {num_workers} workers to finish loading...")
+        logger.info(f"[Progress] Waiting for {num_workers} workers to finish loading...")
         ready_start = time.monotonic()
         while ready_counter.value < num_workers:
             # Check if any worker crashed during loading
@@ -203,7 +203,7 @@ def _monitor_workers(
                         r.get()  # raises if worker failed
             _check_timeout(ready_start, "workers to finish loading")
             time.sleep(poll_interval)
-        print(f"[Progress] All {num_workers} workers ready. Starting progress bars.")
+        logger.info(f"[Progress] All {num_workers} workers ready. Starting progress bars.")
 
     with Progress(
         TextColumn("[progress.description]{task.description}"),
@@ -302,7 +302,7 @@ def sample_examples(
         cached_keys: List[str] = saved["keys"]
         # Only keep keys that still exist in the annotation file
         valid_keys = [k for k in cached_keys if k in annotation_file]
-        print(f"[Sampling] Loaded {len(valid_keys)} cached keys from {cache_path}")
+        logger.info(f"[Sampling] Loaded {len(valid_keys)} cached keys from {cache_path}")
         return {k: annotation_file[k] for k in valid_keys}
 
     all_keys = list(annotation_file.keys())
@@ -337,7 +337,7 @@ def sample_examples(
             f,
             indent=2,
         )
-    print(f"[Sampling] Sampled {len(sampled_keys)} keys (seed={seed}), saved to {cache_path}")
+    logger.info(f"[Sampling] Sampled {len(sampled_keys)} keys (seed={seed}), saved to {cache_path}")
 
     return {k: annotation_file[k] for k in sampled_keys}
 
@@ -404,8 +404,8 @@ def worker_inference(
 
     cfg = _build_hydra_cfg(method, device="cuda:0", edit_overrides=edit_overrides)
 
-    print(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
-    print(f"[Worker {worker_idx}/{total_workers}] Processing {len(items)} images")
+    logger.info(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
+    logger.info(f"[Worker {worker_idx}/{total_workers}] Processing {len(items)} images")
 
     # Lazy imports to avoid CUDA init in main process
     from AREdit.utils import get_scale_schedule_from_resolution, load_image, save_image
@@ -413,7 +413,7 @@ def worker_inference(
 
     infinity, vae, text_encoder, text_tokenizer = load_models(cfg)
     editor = create_editor(method, infinity, vae, text_encoder, text_tokenizer, cfg)
-    print(f"[Worker {worker_idx}/{total_workers}] Models loaded.")
+    logger.info(f"[Worker {worker_idx}/{total_workers}] Models loaded.")
     if ready_counter is not None:
         ready_counter.value += 1
 
@@ -534,19 +534,18 @@ def worker_inference(
 
                 # print(f"  Saved per-scale images to {scale_dir}")
             except Exception as scale_err:
-                print(f"  WARNING: Failed to save per-scale images: {scale_err}")
+                logger.warning(f"Failed to save per-scale images: {scale_err}")
 
             # print(f"  Saved to {output_image_path} ({edit_time:.2f}s)")
 
         except Exception as e:
-            print(f"  ERROR: {e}")
-            traceback.print_exc()
+            logger.exception(f"Failed to process {key}: {e}")
             failed += 1
             tracker.advance()
             continue
 
     tracker.stop()
-    print(
+    logger.info(
         f"\n[Worker {worker_idx}] Done: {processed} processed, {skipped} skipped, "
         f"{failed} failed, {total_time:.1f}s total"
     )
@@ -651,7 +650,7 @@ def run_inference(
         launched_gpus = [wa[0] for wa in worker_args]
         gpu_counts = Counter(launched_gpus)
         dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
-        print(f"\n[Inference] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
+        logger.info(f"\n[Inference] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
         try:
@@ -676,14 +675,14 @@ def run_inference(
                         phase_label="Inference",
                     )
                 except TimeoutError as exc:
-                    print(str(exc))
+                    logger.error(str(exc))
                     pool.terminate()
                     raise
             total_proc = sum(r[0] for r in results)
             total_skip = sum(r[1] for r in results)
             total_fail = sum(r[2] for r in results)
             total_t = sum(r[3] for r in results)
-            print(
+            logger.info(
                 f"\n[Inference] Summary: {total_proc} processed, {total_skip} skipped, "
                 f"{total_fail} failed, {total_t:.1f}s total"
             )
@@ -719,18 +718,18 @@ def worker_evaluate(
     src_folder = data_path / "annotation_images"
 
     tag = f"[Eval W{worker_idx}/{total_workers}]"
-    print(f"\n{tag} Starting on GPU {gpu_id}, {len(items_chunk)} images")
+    logger.info(f"\n{tag} Starting on GPU {gpu_id}, {len(items_chunk)} images")
 
     metrics_calculator = MetricsCalculator(device)
 
     import pyiqa
 
-    print(f"{tag} Loading pyiqa models...")
+    logger.info(f"{tag} Loading pyiqa models...")
     iqa_niqe = pyiqa.create_metric("niqe", device=device)
     iqa_brisque = pyiqa.create_metric("brisque", device=device)
     iqa_musiq = pyiqa.create_metric("musiq", device=device)
     iqa_gmsd = pyiqa.create_metric("gmsd", device=device)
-    print(f"{tag} pyiqa models loaded.")
+    logger.info(f"{tag} pyiqa models loaded.")
     if ready_counter is not None:
         ready_counter.value += 1
 
@@ -821,13 +820,12 @@ def worker_evaluate(
             tracker.advance()
 
         except Exception as e:
-            print(f"  {tag} ERROR on {key}: {e}")
-            traceback.print_exc()
+            logger.exception(f"{tag} failed on {key}: {e}")
             tracker.advance()
             continue
 
     tracker.stop()
-    print(f"\n{tag} Computed metrics for {len(rows)}/{len(items_chunk)} images")
+    logger.info(f"\n{tag} Computed metrics for {len(rows)}/{len(items_chunk)} images")
     return rows
 
 
@@ -849,15 +847,15 @@ def evaluate_all(
     *worker_timeout_s* is set, waiting for worker readiness / completion is
     bounded and fails fast on timeout.
     """
-    print("\n" + "=" * 70)
-    print("Evaluating edited images...")
-    print("=" * 70)
+    logger.info("\n" + "=" * 70)
+    logger.info("Evaluating edited images...")
+    logger.info("=" * 70)
 
     if not gpu_ids:
         raise ValueError("gpu_ids must contain at least one GPU ID")
 
     if not items:
-        print("[Evaluation] No items to evaluate.")
+        logger.info("[Evaluation] No items to evaluate.")
         return []
 
     items_list = list(items.items())
@@ -900,7 +898,7 @@ def evaluate_all(
         launched_gpus = [wa[0] for wa in worker_args]
         gpu_counts = Counter(launched_gpus)
         dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
-        print(f"\n[Evaluation] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
+        logger.info(f"\n[Evaluation] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
         manager = ctx.Manager()
         try:
@@ -925,7 +923,7 @@ def evaluate_all(
                         phase_label="Evaluation",
                     )
                 except TimeoutError as exc:
-                    print(str(exc))
+                    logger.error(str(exc))
                     pool.terminate()
                     raise
             rows = []
@@ -934,11 +932,11 @@ def evaluate_all(
         finally:
             manager.shutdown()
 
-    print(f"\n[Evaluation] Computed metrics for {len(rows)}/{len(items)} images")
+    logger.info(f"\n[Evaluation] Computed metrics for {len(rows)}/{len(items)} images")
 
     # --- Compute aggregate artifact score across all rows ---
     if rows:
-        print("[Evaluation] Computing aggregate artifact scores...")
+        logger.info("[Evaluation] Computing aggregate artifact scores...")
         rows = add_artifact_score_to_rows(rows, include_components=False)
 
     return rows
@@ -1001,13 +999,13 @@ def save_results(
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(rounded_rows)
-        print(f"[Results] Per-image metrics saved to {csv_path}")
+        logger.info(f"[Results] Per-image metrics saved to {csv_path}")
 
     # Summary JSON
     summary_path = output_dir / "summary.json"
     with open(summary_path, "w") as f:
         json.dump(summary, f, indent=2)
-    print(f"[Results] Summary saved to {summary_path}")
+    logger.info(f"[Results] Summary saved to {summary_path}")
 
 
 def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
@@ -1068,11 +1066,11 @@ def _should_skip_existing_evaluation(output_dir: Path) -> bool:
     if not has_all_artifacts:
         return False
 
-    print("\n[Skip] Existing evaluation artifacts detected. Skipping this run:")
-    print(f"  Output directory: {output_dir}")
-    print(f"  Summary metrics:  {artifacts['summary_json']}")
-    print(f"  HTML report:      {artifacts['html_report']}")
-    print("  Reminder: delete these files (or change --output-dir) to re-run evaluation.")
+    logger.info("\n[Skip] Existing evaluation artifacts detected. Skipping this run:")
+    logger.info(f"  Output directory: {output_dir}")
+    logger.info(f"  Summary metrics:  {artifacts['summary_json']}")
+    logger.info(f"  HTML report:      {artifacts['html_report']}")
+    logger.info("  Reminder: delete these files (or change --output-dir) to re-run evaluation.")
     return True
 
 
@@ -1197,10 +1195,10 @@ def run_single_method(
     output_images_dir = output_dir / "annotation_images"
     comparisons_dir = output_dir / "comparisons"
 
-    print("\n" + "=" * 70)
-    print(f"Running method: {method.upper()}")
-    print(f"  Output: {output_dir}")
-    print("=" * 70)
+    logger.info("\n" + "=" * 70)
+    logger.info(f"Running method: {method.upper()}")
+    logger.info(f"  Output: {output_dir}")
+    logger.info("=" * 70)
 
     if _should_skip_existing_evaluation(output_dir):
         return
@@ -1220,7 +1218,7 @@ def run_single_method(
             worker_timeout_s=args.worker_timeout_s,
         )
     else:
-        print("\n[Inference] Skipped (--skip-inference)")
+        logger.info("\n[Inference] Skipped (--skip-inference)")
 
     # ---- Phase 2: Evaluation ----
     metrics_rows: List[Dict[str, Any]] = []
@@ -1263,9 +1261,9 @@ def run_single_method(
                 output_dir=output_dir,
             )
         else:
-            print("[Evaluation] No metrics computed — no edited images found.")
+            logger.info("[Evaluation] No metrics computed — no edited images found.")
     else:
-        print("\n[Evaluation] Skipped (--skip-eval)")
+        logger.info("\n[Evaluation] Skipped (--skip-eval)")
 
     # ---- Phase 3: Comparison figures ----
     if not args.skip_comparisons:
@@ -1276,7 +1274,7 @@ def run_single_method(
             metrics_rows=metrics_rows,
         )
     else:
-        print("\n[Comparisons] Skipped (--skip-comparisons)")
+        logger.info("\n[Comparisons] Skipped (--skip-comparisons)")
 
 
 def _cast_override_value(edit_cfg: Any, key: str, value_str: str) -> Any:
@@ -1347,14 +1345,14 @@ def _parse_edit_overrides(
     overrides: Dict[str, str] = {}
     for item in raw_overrides:
         if "=" not in item:
-            print(f"WARNING: Ignoring invalid override (no '='): {item!r}")
+            logger.warning(f"Ignoring invalid override (no '='): {item!r}")
             continue
         key, value_str = item.split("=", 1)
         key = key.strip()
         value_str = value_str.strip()
 
         if not key:
-            print(f"WARNING: Ignoring override with empty key: {item!r}")
+            logger.warning(f"Ignoring override with empty key: {item!r}")
             continue
 
         overrides[key] = value_str
@@ -1366,7 +1364,7 @@ def main() -> None:
     args = parse_args()
 
     if args.worker_timeout_s is not None and args.worker_timeout_s <= 0:
-        print("ERROR: --worker-timeout-s must be > 0 when provided")
+        logger.error("--worker-timeout-s must be > 0 when provided")
         sys.exit(1)
 
     # Parse edit overrides from CLI
@@ -1377,8 +1375,8 @@ def main() -> None:
     methods = [m.strip() for m in args.method.split(",")]
     invalid = [m for m in methods if m not in VALID_METHODS]
     if invalid:
-        print(f"ERROR: Invalid method(s): {', '.join(invalid)}")
-        print(f"Valid methods: {', '.join(sorted(VALID_METHODS))}")
+        logger.error(f"Invalid method(s): {', '.join(invalid)}")
+        logger.error(f"Valid methods: {', '.join(sorted(VALID_METHODS))}")
         sys.exit(1)
 
     # Parse GPU IDs
@@ -1388,49 +1386,49 @@ def main() -> None:
     data_path = Path(args.data_dir).resolve()
     base_output_dir = Path(args.output_dir).resolve()
 
-    print("=" * 70)
-    print("Comprehensive PIE-Bench Evaluation")
-    print(f"  Methods:    {', '.join(methods)}")
-    print(f"  GPUs:       {gpu_ids}")
-    print(f"  Data:       {data_path}")
-    print(f"  Output:     {base_output_dir}")
-    print(f"  Samples:    {args.num_samples or 'all'}")
-    print(f"  Seed:       {args.seed}")
-    print(f"  Skip infer: {args.skip_inference}")
-    print(f"  Worker timeout (s): {args.worker_timeout_s if args.worker_timeout_s is not None else 'disabled'}")
+    logger.info("=" * 70)
+    logger.info("Comprehensive PIE-Bench Evaluation")
+    logger.info(f"  Methods:    {', '.join(methods)}")
+    logger.info(f"  GPUs:       {gpu_ids}")
+    logger.info(f"  Data:       {data_path}")
+    logger.info(f"  Output:     {base_output_dir}")
+    logger.info(f"  Samples:    {args.num_samples or 'all'}")
+    logger.info(f"  Seed:       {args.seed}")
+    logger.info(f"  Skip infer: {args.skip_inference}")
+    logger.info(f"  Worker timeout (s): {args.worker_timeout_s if args.worker_timeout_s is not None else 'disabled'}")
     if edit_overrides:
-        print(f"  Edit overrides: {edit_overrides}")
-    print("=" * 70)
+        logger.info(f"  Edit overrides: {edit_overrides}")
+    logger.info("=" * 70)
 
     # Load annotations
     mapping_path = data_path / "mapping_file.json"
     if not mapping_path.exists():
-        print(f"ERROR: Mapping file not found: {mapping_path}")
+        logger.error(f"Mapping file not found: {mapping_path}")
         sys.exit(1)
 
     with open(mapping_path) as f:
         annotation_file = json.load(f)
-    print(f"Loaded {len(annotation_file)} annotations")
+    logger.info(f"Loaded {len(annotation_file)} annotations")
 
     # Select examples: single key or sampled set
     if args.example_key is not None:
         key = args.example_key
         if key not in annotation_file:
-            print(f"ERROR: Example key {key!r} not found in {mapping_path}")
-            print(f"  Available keys start with: {', '.join(sorted(annotation_file.keys())[:5])} ...")
+            logger.error(f"Example key {key!r} not found in {mapping_path}")
+            logger.info(f"  Available keys start with: {', '.join(sorted(annotation_file.keys())[:5])} ...")
             sys.exit(1)
         items = {key: annotation_file[key]}
-        print(f"Running on single example: {key}")
+        logger.info(f"Running on single example: {key}")
     else:
         items = sample_examples(annotation_file, args.num_samples, args.seed, base_output_dir)
-    print(f"Working with {len(items)} examples")
+    logger.info(f"Working with {len(items)} examples")
 
     # Run each method sequentially
     for i, method in enumerate(methods, 1):
         if len(methods) > 1:
-            print("\n" + "#" * 70)
-            print(f"# Method {i}/{len(methods)}: {method}")
-            print("#" * 70)
+            logger.info("\n" + "#" * 70)
+            logger.info(f"# Method {i}/{len(methods)}: {method}")
+            logger.info("#" * 70)
             # Each method gets its own subdirectory
             output_dir = base_output_dir / method
         else:
@@ -1449,14 +1447,14 @@ def main() -> None:
             num_workers=args.num_workers,
         )
 
-    print("\n" + "=" * 70)
-    print("Done!")
+    logger.info("\n" + "=" * 70)
+    logger.info("Done!")
     if len(methods) > 1:
         for method in methods:
-            print(f"  {method}: {base_output_dir / method}")
+            logger.info(f"  {method}: {base_output_dir / method}")
     else:
-        print(f"  Output directory: {base_output_dir}")
-    print("=" * 70)
+        logger.info(f"  Output directory: {base_output_dir}")
+    logger.info("=" * 70)
 
 
 if __name__ == "__main__":

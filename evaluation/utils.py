@@ -5,6 +5,7 @@ used by both run_pie_bench.py and run_full_eval.py.
 """
 
 import json
+import logging
 import multiprocessing as mp
 import os
 import time
@@ -20,6 +21,8 @@ from PIL import Image
 
 matplotlib.use("Agg")  # non-interactive backend
 
+logger = logging.getLogger(__name__)
+
 
 def load_models(cfg: DictConfig) -> Tuple[Any, Any, Any, Any]:
     """Load all required models."""
@@ -31,7 +34,7 @@ def load_models(cfg: DictConfig) -> Tuple[Any, Any, Any, Any]:
         load_visual_tokenizer,
     )
 
-    print("[Loading models...]")
+    logger.info("[Loading models...]")
     start_time = time.time()
 
     # Create args namespace for model loading
@@ -61,19 +64,19 @@ def load_models(cfg: DictConfig) -> Tuple[Any, Any, Any, Any]:
     )
 
     # Load text encoder
-    print("[Loading tokenizer and text encoder]")
+    logger.info("[Loading tokenizer and text encoder]")
     text_tokenizer, text_encoder = load_tokenizer(t5_path=cfg.model.t5_path)
 
     # Load VAE
-    print("[Loading VAE]")
+    logger.info("[Loading VAE]")
     vae = load_visual_tokenizer(model_args)
 
     # Load Infinity transformer
-    print("[Loading Infinity transformer]")
+    logger.info("[Loading Infinity transformer]")
     infinity = load_transformer(vae, model_args)
 
     load_time = time.time() - start_time
-    print(f"[Models loaded in {load_time:.2f}s]")
+    logger.info(f"[Models loaded in {load_time:.2f}s]")
 
     return infinity, vae, text_encoder, text_tokenizer
 
@@ -824,7 +827,7 @@ def generate_html_report(
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html_content)
 
-    print(f"[Results] HTML evaluation report saved to {html_path}")
+    logger.info(f"[Results] HTML evaluation report saved to {html_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -1023,7 +1026,7 @@ def save_comparison_figures(
     metrics_rows: List[Dict[str, Any]],
 ) -> None:
     """Generate comparison figures using per-scale reconstructed images (parallel)."""
-    print("\n[Comparisons] Generating scale-by-scale comparison figures...")
+    logger.info("\n[Comparisons] Generating scale-by-scale comparison figures...")
 
     # Build lookup for metric rows
     metrics_by_key = {r["file_id"]: r for r in metrics_rows}
@@ -1052,11 +1055,11 @@ def save_comparison_figures(
         )
 
     if not tasks:
-        print("[Comparisons] No figures to generate.")
+        logger.info("[Comparisons] No figures to generate.")
         return
 
     n_workers = max(1, min(mp.cpu_count() // 5 * 4, len(tasks)))
-    print(f"[Comparisons] Generating {len(tasks)} figures with {n_workers}/{mp.cpu_count()} workers...")
+    logger.info(f"[Comparisons] Generating {len(tasks)} figures with {n_workers}/{mp.cpu_count()} workers...")
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -1064,4 +1067,4 @@ def save_comparison_figures(
         results = pool.map(_generate_one_figure, tasks)
 
     count = sum(1 for r in results if r is not None)
-    print(f"[Comparisons] Saved {count} comparison figures to {comparisons_dir}")
+    logger.info(f"[Comparisons] Saved {count} comparison figures to {comparisons_dir}")
