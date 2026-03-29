@@ -29,8 +29,8 @@ cross_attn_mask_quantile: 0.75  # Quantile used to binarize attention maps
 cross_attn_mask_max_resolution: 64  # Max resolution for cross-attn mask capture
 cross_attn_keep_components: 1  # Number of connected components to preserve
 cross_attn_mask_mode: null  # none, per_scale, composite, or null for legacy behavior
-composite_blur_kernel: 5  # Gaussian kernel size for composite mask smoothing
-composite_blur_sigma: 2.0  # Gaussian sigma for composite mask smoothing
+composite_blur_kernel: 5  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
+composite_blur_sigma: 2.0  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
 soft_mask_temperature: 10.0  # Sigmoid steepness for soft attention masks
 soft_mask_threshold: 0.5  # Midpoint for soft attention-mask sharpening
 elastic_gating_alpha: 1.0  # Base alpha for attention-guided elastic gating
