@@ -313,6 +313,7 @@ def call_edit_image(
             seed=cfg.runtime.seed,
             scale_schedule=scale_schedule,
             gt_mask=gt_mask,
+            use_gt_mask_for_editing=edit_cfg.get("use_gt_mask", False),
             return_intermediates=return_intermediates,
             gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
             gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
