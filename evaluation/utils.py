@@ -214,6 +214,10 @@ def create_editor(
             elastic_tgt_mask_blur_kernel=dcre_cfg.get("elastic_tgt_mask_blur_kernel", 0),
             elastic_tgt_mask_blur_sigma=dcre_cfg.get("elastic_tgt_mask_blur_sigma", 0.0),
             elastic_tgt_mask_power=dcre_cfg.get("elastic_tgt_mask_power", 1.0),
+            elastic_gate_aggregate_method=dcre_cfg.get("elastic_gate_aggregate_method", "max"),
+            elastic_gate_scale_topk=dcre_cfg.get("elastic_gate_scale_topk", 0),
+            elastic_gate_consensus_threshold=dcre_cfg.get("elastic_gate_consensus_threshold", 0.5),
+            elastic_gate_tgt_blend=dcre_cfg.get("elastic_gate_tgt_blend", 0.0),
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR

@@ -51,3 +51,7 @@ elastic_tgt_mask_method: sigmoid  # Method for target elastic mask: sigmoid/quan
 elastic_tgt_mask_blur_kernel: 0  # Optional blur kernel used by lcc_soft (0 => fallback to composite blur)
 elastic_tgt_mask_blur_sigma: 0.0  # Optional blur sigma used by lcc_soft (0 => fallback to composite blur)
 elastic_tgt_mask_power: 1.0  # Exponent for power_sigmoid mask shaping
+elastic_gate_aggregate_method: max  # Aggregate elastic gate across scales: max/mean/topk_mean/consensus
+elastic_gate_scale_topk: 0  # Number of scales for topk_mean (0 => half of scales)
+elastic_gate_consensus_threshold: 0.5  # Per-scale activation threshold for consensus aggregation
+elastic_gate_tgt_blend: 0.0  # Blend aggregate gate with target-attn aggregate (0..1)
