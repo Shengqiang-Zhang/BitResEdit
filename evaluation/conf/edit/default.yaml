@@ -28,6 +28,13 @@ cross_attn_mask_quantile: 0.75  # Quantile used to binarize attention maps
 cross_attn_mask_max_resolution: 64  # Max resolution for cross-attn mask capture
 cross_attn_keep_components: 1  # Number of connected components to preserve
 cross_attn_mask_mode: per_scale  # none, per_scale, or composite
+cross_attn_constraint_method: quantile_lcc  # quantile_lcc/head_topk/layer_weighted/adaptive_hysteresis/token_saliency/scale_consistency
+cross_attn_head_topk: 4  # Number of strongest heads to keep for head_topk fusion
+cross_attn_layer_weight_power: 1.0  # Late-layer emphasis power for layer_weighted fusion
+cross_attn_hysteresis_high_quantile: 0.85  # High threshold quantile for adaptive_hysteresis
+cross_attn_hysteresis_low_quantile: 0.6  # Low threshold quantile for adaptive_hysteresis
+cross_attn_token_saliency_power: 1.0  # Exponent for token-saliency weighting in token_saliency mode
+cross_attn_scale_consistency_ema: 0.6  # EMA weight for coarse-to-fine prior in scale_consistency mode
 composite_blur_kernel: 5  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
 composite_blur_sigma: 2.0  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
 soft_mask_temperature: 10.0  # Sigmoid steepness for soft attention masks

@@ -84,9 +84,14 @@ class _AttentionRefineState:
     attn_count: Optional[List[int]] = None
     capture_edit_region: bool = False
     edit_token_indices: Optional[List[int]] = None
+    edit_token_weight_mode: str = "uniform"
+    edit_token_weight_power: float = 1.0
     edit_region_apply_scales: Optional[List[bool]] = None
     edit_region_sum: Optional[List[Optional[torch.Tensor]]] = None
     edit_region_count: Optional[List[int]] = None
+    edit_region_head_sum: Optional[List[Optional[torch.Tensor]]] = None
+    edit_region_head_count: Optional[List[int]] = None
+    edit_region_layer_maps: Optional[List[List[torch.Tensor]]] = None
     # Target-direction edit-region capture (for elastic gating)
     capture_tgt_edit_region: bool = False
     tgt_edit_token_indices: Optional[List[int]] = None
@@ -176,6 +181,9 @@ class _RefinedCrossAttention(nn.Module):
             region_sum: List[Optional[torch.Tensor]],
             region_count: List[int],
             apply_scales: Optional[List[bool]],
+            head_sum: Optional[List[Optional[torch.Tensor]]] = None,
+            head_count: Optional[List[int]] = None,
+            layer_maps: Optional[List[List[torch.Tensor]]] = None,
         ) -> None:
             if scale_idx >= len(region_sum):
                 return
@@ -184,6 +192,7 @@ class _RefinedCrossAttention(nn.Module):
                     return
             batch_indices = self.state.apply_batch_indices or [0]
             per_batch_maps: List[torch.Tensor] = []
+            per_batch_head_maps: List[torch.Tensor] = []
             for batch_idx in batch_indices:
                 if batch_idx >= attn_weights.shape[0]:
                     continue
@@ -198,11 +207,29 @@ class _RefinedCrossAttention(nn.Module):
                     device=attn_weights.device,
                     dtype=torch.long,
                 )
+                # [heads, query, edited_tokens]
+                attn_slice = attn_weights[batch_idx, :, :, token_idx_tensor]
+                if self.state.edit_token_weight_mode == "saliency":
+                    # Token saliency from average attention mass over heads+queries.
+                    token_saliency = attn_slice.mean(dim=(0, 1))
+                    token_weights = token_saliency.clamp(min=1e-8).pow(
+                        self.state.edit_token_weight_power
+                    )
+                    token_weights = token_weights / token_weights.sum().clamp(min=1e-8)
+                    token_weights = token_weights.view(1, 1, -1)
+                    weighted_attn_slice = attn_slice * token_weights
+                    query_map = weighted_attn_slice.sum(dim=2).mean(dim=0)
+                    head_query_map = weighted_attn_slice.sum(dim=2)
+                else:
+                    # Uniform weighting over edited tokens.
+                    query_map = attn_slice.mean(dim=(0, 2))
+                    head_query_map = attn_slice.mean(dim=2)
                 # [heads, query, edited_tokens] -> [query]
-                query_map = attn_weights[
-                    batch_idx, :, :, token_idx_tensor
-                ].mean(dim=(0, 2))
                 per_batch_maps.append(query_map.reshape(scale_h, scale_w))
+                if head_sum is not None and head_count is not None:
+                    per_batch_head_maps.append(
+                        head_query_map.reshape(attn_slice.shape[0], scale_h, scale_w)
+                    )
             if not per_batch_maps:
                 return
             scale_map = (
@@ -216,6 +243,21 @@ class _RefinedCrossAttention(nn.Module):
                     region_sum[scale_idx] + scale_map.detach()
                 )
                 region_count[scale_idx] += 1
+            if (
+                head_sum is not None
+                and head_count is not None
+                and scale_idx < len(head_sum)
+                and per_batch_head_maps
+            ):
+                scale_head_map = torch.stack(per_batch_head_maps, dim=0).mean(dim=0)
+                if head_sum[scale_idx] is None:
+                    head_sum[scale_idx] = scale_head_map.detach().clone()
+                    head_count[scale_idx] = 1
+                else:
+                    head_sum[scale_idx] = head_sum[scale_idx] + scale_head_map.detach()
+                    head_count[scale_idx] += 1
+            if layer_maps is not None and scale_idx < len(layer_maps):
+                layer_maps[scale_idx].append(scale_map.detach().clone())
 
         # Source-direction capture (existing behaviour).
         if (
@@ -229,6 +271,9 @@ class _RefinedCrossAttention(nn.Module):
                 self.state.edit_region_sum,
                 self.state.edit_region_count,
                 self.state.edit_region_apply_scales,
+                self.state.edit_region_head_sum,
+                self.state.edit_region_head_count,
+                self.state.edit_region_layer_maps,
             )
 
         # Target-direction capture (elastic gating).
@@ -715,6 +760,11 @@ class InfinityEditor:
         state.edit_region_apply_scales = None
         state.edit_region_sum = None
         state.edit_region_count = None
+        state.edit_region_head_sum = None
+        state.edit_region_head_count = None
+        state.edit_region_layer_maps = None
+        state.edit_token_weight_mode = "uniform"
+        state.edit_token_weight_power = 1.0
         state.capture_tgt_edit_region = False
         state.tgt_edit_token_indices = None
         state.tgt_edit_region_apply_scales = None
@@ -727,6 +777,8 @@ class InfinityEditor:
         edit_token_indices: List[int],
         max_resolution: int,
         apply_batch_indices: List[int],
+        token_weight_mode: str = "uniform",
+        token_weight_power: float = 1.0,
     ) -> None:
         """Prepare per-scale capture of edited-token cross-attention maps."""
         self._ensure_attention_refinement_wrapped()
@@ -734,12 +786,24 @@ class InfinityEditor:
         state.scale_schedule = scale_schedule
         state.capture_edit_region = True
         state.edit_token_indices = edit_token_indices
+        if token_weight_mode not in ("uniform", "saliency"):
+            raise ValueError(
+                f"Invalid token_weight_mode: {token_weight_mode!r}. "
+                "Expected 'uniform' or 'saliency'."
+            )
+        if token_weight_power <= 0:
+            raise ValueError(f"token_weight_power must be positive, got {token_weight_power}")
+        state.edit_token_weight_mode = token_weight_mode
+        state.edit_token_weight_power = float(token_weight_power)
         state.apply_batch_indices = apply_batch_indices
         state.edit_region_apply_scales = [
             max(pn[1], pn[2]) <= max_resolution for pn in scale_schedule
         ]
         state.edit_region_sum = [None for _ in scale_schedule]
         state.edit_region_count = [0 for _ in scale_schedule]
+        state.edit_region_head_sum = [None for _ in scale_schedule]
+        state.edit_region_head_count = [0 for _ in scale_schedule]
+        state.edit_region_layer_maps = [[] for _ in scale_schedule]
 
     def _prepare_tgt_edit_region_capture(
         self,
@@ -788,6 +852,42 @@ class InfinityEditor:
         if count <= 0:
             return None
         return (state.edit_region_sum[scale_idx] / float(count)).detach().clone()
+
+    def _get_captured_edit_region_head_map(
+        self,
+        scale_idx: int,
+    ) -> Optional[torch.Tensor]:
+        """Return the averaged per-head edited-token attention map for one scale."""
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return None
+        state = self._attn_refine_state
+        if state.edit_region_head_sum is None or state.edit_region_head_count is None:
+            return None
+        if scale_idx >= len(state.edit_region_head_sum):
+            return None
+        if state.edit_region_head_sum[scale_idx] is None:
+            return None
+        count = state.edit_region_head_count[scale_idx]
+        if count <= 0:
+            return None
+        return (state.edit_region_head_sum[scale_idx] / float(count)).detach().clone()
+
+    def _get_captured_edit_region_layer_maps(
+        self,
+        scale_idx: int,
+    ) -> Optional[List[torch.Tensor]]:
+        """Return per-layer edited-token attention maps captured for one scale."""
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return None
+        state = self._attn_refine_state
+        if state.edit_region_layer_maps is None:
+            return None
+        if scale_idx >= len(state.edit_region_layer_maps):
+            return None
+        layer_maps = state.edit_region_layer_maps[scale_idx]
+        if not layer_maps:
+            return None
+        return [layer_map.detach().clone() for layer_map in layer_maps]
 
     def _get_captured_tgt_edit_region_map(
         self,
