@@ -1162,11 +1162,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--worker-timeout-s",
         type=float,
-        default=180.0,
+        default=1800.0,
         help=(
             "Timeout in seconds for each multiprocessing stage (worker "
             "loading/progress/result collection). If exceeded, pending "
-            "workers are reported and the run fails fast. Default: 180."
+            "workers are reported and the run fails fast. Default: 1800."
         ),
     )
     parser.add_argument(
