@@ -834,6 +834,17 @@ class InfinityEditor:
         if state.apply_batch_indices is None:
             state.apply_batch_indices = apply_batch_indices
 
+    def _finalize_edit_region_capture(self) -> None:
+        """Stop source edit-region accumulation while keeping captured maps."""
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return
+        state = self._attn_refine_state
+        state.capture_edit_region = False
+        state.edit_token_indices = None
+        state.edit_region_apply_scales = None
+        state.edit_token_weight_mode = "uniform"
+        state.edit_token_weight_power = 1.0
+
     def _get_captured_edit_region_map(
         self,
         scale_idx: int,
