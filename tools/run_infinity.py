@@ -8,6 +8,7 @@ import os.path as osp
 import re
 import shutil
 import time
+from pathlib import Path
 from typing import List
 
 import cv2
@@ -182,16 +183,105 @@ def get_prompt_id(prompt):
 
 
 def save_slim_model(infinity_model_path, save_file=None, device="cpu", key="gpt_fsdp"):
+    # Keep only the inference weights so later loads can skip trainer metadata.
+    infinity_model_path = Path(infinity_model_path)
+    save_path = Path(save_file) if save_file else infinity_model_path.with_name(f"{infinity_model_path.stem}-slim.pth")
     print("[Save slim model]")
     full_ckpt = torch.load(infinity_model_path, map_location=device)
     infinity_slim = full_ckpt["trainer"][key]
-    # ema_state_dict = cpu_d['trainer'].get('gpt_ema_fsdp', state_dict)
-    if not save_file:
-        save_file = osp.splitext(infinity_model_path)[0] + "-slim.pth"
-    print(f"Save to {save_file}")
-    torch.save(infinity_slim, save_file)
+    print(f"Save to {save_path}")
+    torch.save(infinity_slim, save_path)
     print("[Save slim model] done")
-    return save_file
+    return str(save_path)
+
+
+def _copy_file_atomic(source_path: Path, target_path: Path) -> None:
+    # Copy to a temporary name first so readers never observe a partial checkpoint.
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+    try:
+        shutil.copyfile(source_path, temp_path)
+        temp_path.replace(target_path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def _acquire_cache_lock(lock_path: Path, timeout_seconds: float = 1800.0, poll_interval_seconds: float = 1.0) -> None:
+    # Serialize checkpoint cache writes across workers that share the same node-local path.
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    start_time = time.monotonic()
+    while True:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(lock_fd)
+            return
+        except FileExistsError:
+            if time.monotonic() - start_time > timeout_seconds:
+                raise TimeoutError(f"Timed out while waiting for checkpoint cache lock: {lock_path}")
+            time.sleep(poll_interval_seconds)
+
+
+def _release_cache_lock(lock_path: Path) -> None:
+    # Remove the lock file once the shared cache artifact is ready for readers.
+    lock_path.unlink(missing_ok=True)
+
+
+def _is_corrupted_checkpoint_error(error: RuntimeError) -> bool:
+    # Retry only for the partial-copy zip error we expect from stale shared-cache files.
+    error_text = str(error)
+    return "PytorchStreamReader failed reading zip archive" in error_text or "failed finding central directory" in error_text
+
+
+def _prepare_cached_checkpoint_path(
+    model_path: str,
+    cache_dir: str,
+    device="cpu",
+    enable_model_cache: bool = False,
+    force_refresh: bool = False,
+) -> Path:
+    # Materialize a process-safe node-local checkpoint copy when shared caching is enabled.
+    source_model_path = Path(model_path)
+    if not enable_model_cache or not cache_dir:
+        return source_model_path
+
+    cache_root = Path(cache_dir)
+    if not cache_root.exists():
+        return source_model_path
+
+    local_model_path = cache_root / "tmp" / source_model_path.as_posix().replace("/", "_")
+    source_slim_model_path = Path(str(source_model_path).replace("ar-", "slim-"))
+    local_slim_model_path = cache_root / "tmp" / source_slim_model_path.as_posix().replace("/", "_")
+    lock_path = local_slim_model_path.with_name(f"{local_slim_model_path.name}.lock")
+
+    print(f"model_path: {source_model_path}, slim_model_path: {source_slim_model_path}")
+    print(f"local_model_path: {local_model_path}, local_slim_model_path: {local_slim_model_path}")
+
+    if local_slim_model_path.exists() and not force_refresh:
+        return local_slim_model_path
+
+    _acquire_cache_lock(lock_path)
+    try:
+        if force_refresh and local_slim_model_path.exists():
+            local_slim_model_path.unlink()
+        if local_slim_model_path.exists():
+            return local_slim_model_path
+
+        if source_slim_model_path.exists():
+            print(f"copy {source_slim_model_path} to {local_slim_model_path}")
+            _copy_file_atomic(source_slim_model_path, local_slim_model_path)
+            return local_slim_model_path
+
+        if not local_model_path.exists():
+            print(f"copy {source_model_path} to {local_model_path}")
+            _copy_file_atomic(source_model_path, local_model_path)
+
+        save_slim_model(local_model_path, save_file=local_slim_model_path, device=device)
+        if local_model_path != local_slim_model_path and local_model_path.exists():
+            local_model_path.unlink()
+        return local_slim_model_path
+    finally:
+        _release_cache_lock(lock_path)
 
 
 def load_tokenizer(t5_path=""):
@@ -346,39 +436,18 @@ def load_visual_tokenizer(args):
 
 def load_transformer(vae, args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model_path = args.model_path
+    source_model_path = Path(args.model_path)
     if args.checkpoint_type == "torch":
-        # copy large model to local; save slim to local; and copy slim to nas; load local slim model
-        if osp.exists(args.cache_dir):
-            local_model_path = osp.join(args.cache_dir, "tmp", model_path.replace("/", "_"))
-        else:
-            local_model_path = model_path
-        if args.enable_model_cache:
-            slim_model_path = model_path.replace("ar-", "slim-")
-            local_slim_model_path = local_model_path.replace("ar-", "slim-")
-            os.makedirs(osp.dirname(local_slim_model_path), exist_ok=True)
-            print(f"model_path: {model_path}, slim_model_path: {slim_model_path}")
-            print(f"local_model_path: {local_model_path}, local_slim_model_path: {local_slim_model_path}")
-            if not osp.exists(local_slim_model_path):
-                if osp.exists(slim_model_path):
-                    print(f"copy {slim_model_path} to {local_slim_model_path}")
-                    shutil.copyfile(slim_model_path, local_slim_model_path)
-                else:
-                    if not osp.exists(local_model_path):
-                        print(f"copy {model_path} to {local_model_path}")
-                        shutil.copyfile(model_path, local_model_path)
-                    save_slim_model(local_model_path, save_file=local_slim_model_path, device=device)
-                    print(f"copy {local_slim_model_path} to {slim_model_path}")
-                    if not osp.exists(slim_model_path):
-                        shutil.copyfile(local_slim_model_path, slim_model_path)
-                        os.remove(local_model_path)
-                        os.remove(model_path)
-            slim_model_path = local_slim_model_path
-        else:
-            slim_model_path = model_path
-        print(f"load checkpoint from {slim_model_path}")
+        # Prepare the node-local cache before constructing the model so all workers load the same artifact.
+        resolved_model_path = _prepare_cached_checkpoint_path(
+            model_path=str(source_model_path),
+            cache_dir=args.cache_dir,
+            device=device,
+            enable_model_cache=bool(args.enable_model_cache),
+        )
+        print(f"load checkpoint from {resolved_model_path}")
     elif args.checkpoint_type == "torch_shard":
-        slim_model_path = model_path
+        resolved_model_path = source_model_path
 
     if args.model_type == "infinity_2b":
         kwargs_model = dict(
@@ -398,14 +467,14 @@ def load_transformer(vae, args):
         kwargs_model = dict(depth=40, embed_dim=2688, num_heads=24, drop_path_rate=0.1, mlp_ratio=4, block_chunks=4)
     elif args.model_type == "infinity_layer48":
         kwargs_model = dict(depth=48, embed_dim=3360, num_heads=28, drop_path_rate=0.1, mlp_ratio=4, block_chunks=4)
-    infinity = load_infinity(
+    load_kwargs = dict(
         rope2d_each_sa_layer=args.rope2d_each_sa_layer,
         rope2d_normalized_by_hw=args.rope2d_normalized_by_hw,
         use_scale_schedule_embedding=args.use_scale_schedule_embedding,
         pn=args.pn,
         use_bit_label=args.use_bit_label,
         add_lvl_embeding_only_first_block=args.add_lvl_embeding_only_first_block,
-        model_path=slim_model_path,
+        model_path=str(resolved_model_path),
         scale_schedule=None,
         vae=vae,
         device=device,
@@ -416,6 +485,27 @@ def load_transformer(vae, args):
         bf16=args.bf16,
         checkpoint_type=args.checkpoint_type,
     )
+    try:
+        infinity = load_infinity(**load_kwargs)
+    except RuntimeError as error:
+        # Rebuild a stale cached checkpoint once if a prior worker left behind a truncated file.
+        if (
+            args.checkpoint_type != "torch"
+            or not bool(args.enable_model_cache)
+            or resolved_model_path == source_model_path
+            or not _is_corrupted_checkpoint_error(error)
+        ):
+            raise
+        print(f"Detected corrupted cached checkpoint at {resolved_model_path}; rebuilding from {source_model_path}")
+        resolved_model_path = _prepare_cached_checkpoint_path(
+            model_path=str(source_model_path),
+            cache_dir=args.cache_dir,
+            device=device,
+            enable_model_cache=True,
+            force_refresh=True,
+        )
+        load_kwargs["model_path"] = str(resolved_model_path)
+        infinity = load_infinity(**load_kwargs)
     return infinity
 
 
