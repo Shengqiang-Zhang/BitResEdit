@@ -43,6 +43,97 @@ class CacheEntry:
     scale_w: int = 0
 
 
+@dataclass(frozen=True)
+class PromptTokenGroup:
+    """Describe one semantic token group on one side of the prompt diff."""
+
+    key: str
+    role: str
+    prompt_side: str
+    token_indices: List[int]
+    tokens: List[str]
+    text: str
+
+    def to_dict(self) -> Dict[str, object]:
+        """Serialize the token group into plain Python data."""
+        return {
+            "key": self.key,
+            "role": self.role,
+            "prompt_side": self.prompt_side,
+            "token_indices": list(self.token_indices),
+            "tokens": list(self.tokens),
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True)
+class PromptEditLayout:
+    """Represent an operation-aware prompt alignment for one edit request."""
+
+    source_tokens: List[str]
+    target_tokens: List[str]
+    preserved_groups: List[PromptTokenGroup]
+    replace_pairs: List[Tuple[PromptTokenGroup, PromptTokenGroup]]
+    insert_groups: List[PromptTokenGroup]
+    delete_groups: List[PromptTokenGroup]
+
+    def get_source_capture_groups(self) -> List[PromptTokenGroup]:
+        """Return source-side groups needed to build source scene supports."""
+        source_groups = list(self.preserved_groups)
+        source_groups.extend(src_group for src_group, _ in self.replace_pairs)
+        source_groups.extend(self.delete_groups)
+        return source_groups
+
+    def get_target_capture_groups(self) -> List[PromptTokenGroup]:
+        """Return target-side groups needed to build target intent maps."""
+        target_groups = [tgt_group for _, tgt_group in self.replace_pairs]
+        target_groups.extend(self.insert_groups)
+        return target_groups
+
+    def get_source_operation_indices(self) -> List[int]:
+        """Flatten source-side replace/delete token indices into one list."""
+        flat_indices: Set[int] = set()
+        for src_group, _ in self.replace_pairs:
+            flat_indices.update(src_group.token_indices)
+        for delete_group in self.delete_groups:
+            flat_indices.update(delete_group.token_indices)
+        return sorted(flat_indices)
+
+    def get_target_operation_indices(self) -> List[int]:
+        """Flatten target-side replace/insert token indices into one list."""
+        flat_indices: Set[int] = set()
+        for _, tgt_group in self.replace_pairs:
+            flat_indices.update(tgt_group.token_indices)
+        for insert_group in self.insert_groups:
+            flat_indices.update(insert_group.token_indices)
+        return sorted(flat_indices)
+
+    def has_target_intent_groups(self) -> bool:
+        """Report whether the target prompt defines a new object intent."""
+        return bool(self.replace_pairs or self.insert_groups)
+
+    def has_operations(self) -> bool:
+        """Report whether the edit contains replace, insert, or delete groups."""
+        return bool(self.replace_pairs or self.insert_groups or self.delete_groups)
+
+    def to_dict(self) -> Dict[str, object]:
+        """Serialize the edit layout into plain Python data."""
+        return {
+            "source_tokens": list(self.source_tokens),
+            "target_tokens": list(self.target_tokens),
+            "preserved_groups": [group.to_dict() for group in self.preserved_groups],
+            "replace_pairs": [
+                {
+                    "source": src_group.to_dict(),
+                    "target": tgt_group.to_dict(),
+                }
+                for src_group, tgt_group in self.replace_pairs
+            ],
+            "insert_groups": [group.to_dict() for group in self.insert_groups],
+            "delete_groups": [group.to_dict() for group in self.delete_groups],
+        }
+
+
 @dataclass
 class EditCache:
     """Complete cache for source image."""
@@ -55,6 +146,7 @@ class EditCache:
     tgt_edit_indices: List[int] = field(default_factory=list)
     source_tokens: List[str] = field(default_factory=list)
     target_tokens: List[str] = field(default_factory=list)
+    edit_layout: Optional[PromptEditLayout] = None
 
     def __len__(self):
         # Return number of cached scales.
@@ -98,6 +190,18 @@ class _AttentionRefineState:
     tgt_edit_region_apply_scales: Optional[List[bool]] = None
     tgt_edit_region_sum: Optional[List[Optional[torch.Tensor]]] = None
     tgt_edit_region_count: Optional[List[int]] = None
+    capture_named_src_edit_region: bool = False
+    named_src_edit_token_groups: Optional[Dict[str, List[int]]] = None
+    named_src_edit_token_weight_mode: str = "uniform"
+    named_src_edit_token_weight_power: float = 1.0
+    named_src_edit_region_apply_scales: Optional[List[bool]] = None
+    named_src_edit_region_sum: Optional[Dict[str, List[Optional[torch.Tensor]]]] = None
+    named_src_edit_region_count: Optional[Dict[str, List[int]]] = None
+    capture_named_tgt_edit_region: bool = False
+    named_tgt_edit_token_groups: Optional[Dict[str, List[int]]] = None
+    named_tgt_edit_region_apply_scales: Optional[List[bool]] = None
+    named_tgt_edit_region_sum: Optional[Dict[str, List[Optional[torch.Tensor]]]] = None
+    named_tgt_edit_region_count: Optional[Dict[str, List[int]]] = None
 
 
 class _RefinedCrossAttention(nn.Module):
@@ -127,6 +231,18 @@ class _RefinedCrossAttention(nn.Module):
                 return True
             if self.state.scale_idx < len(self.state.tgt_edit_region_apply_scales):
                 if self.state.tgt_edit_region_apply_scales[self.state.scale_idx]:
+                    return True
+        if self.state.capture_named_src_edit_region:
+            if self.state.named_src_edit_region_apply_scales is None:
+                return True
+            if self.state.scale_idx < len(self.state.named_src_edit_region_apply_scales):
+                if self.state.named_src_edit_region_apply_scales[self.state.scale_idx]:
+                    return True
+        if self.state.capture_named_tgt_edit_region:
+            if self.state.named_tgt_edit_region_apply_scales is None:
+                return True
+            if self.state.scale_idx < len(self.state.named_tgt_edit_region_apply_scales):
+                if self.state.named_tgt_edit_region_apply_scales[self.state.scale_idx]:
                     return True
         if not self.state.enabled:
             return False
@@ -181,6 +297,8 @@ class _RefinedCrossAttention(nn.Module):
             region_sum: List[Optional[torch.Tensor]],
             region_count: List[int],
             apply_scales: Optional[List[bool]],
+            token_weight_mode: str = "uniform",
+            token_weight_power: float = 1.0,
             head_sum: Optional[List[Optional[torch.Tensor]]] = None,
             head_count: Optional[List[int]] = None,
             layer_maps: Optional[List[List[torch.Tensor]]] = None,
@@ -209,11 +327,11 @@ class _RefinedCrossAttention(nn.Module):
                 )
                 # [heads, query, edited_tokens]
                 attn_slice = attn_weights[batch_idx, :, :, token_idx_tensor]
-                if self.state.edit_token_weight_mode == "saliency":
+                if token_weight_mode == "saliency":
                     # Token saliency from average attention mass over heads+queries.
                     token_saliency = attn_slice.mean(dim=(0, 1))
                     token_weights = token_saliency.clamp(min=1e-8).pow(
-                        self.state.edit_token_weight_power
+                        token_weight_power
                     )
                     token_weights = token_weights / token_weights.sum().clamp(min=1e-8)
                     token_weights = token_weights.view(1, 1, -1)
@@ -271,6 +389,8 @@ class _RefinedCrossAttention(nn.Module):
                 self.state.edit_region_sum,
                 self.state.edit_region_count,
                 self.state.edit_region_apply_scales,
+                self.state.edit_token_weight_mode,
+                self.state.edit_token_weight_power,
                 self.state.edit_region_head_sum,
                 self.state.edit_region_head_count,
                 self.state.edit_region_layer_maps,
@@ -288,7 +408,51 @@ class _RefinedCrossAttention(nn.Module):
                 self.state.tgt_edit_region_sum,
                 self.state.tgt_edit_region_count,
                 self.state.tgt_edit_region_apply_scales,
+                "uniform",
+                1.0,
             )
+
+        # Named source-group capture used by SCOPE-style scene decomposition.
+        if (
+            self.state.capture_named_src_edit_region
+            and self.state.named_src_edit_token_groups is not None
+            and self.state.named_src_edit_region_sum is not None
+            and self.state.named_src_edit_region_count is not None
+        ):
+            for group_key, token_indices in self.state.named_src_edit_token_groups.items():
+                region_sum = self.state.named_src_edit_region_sum.get(group_key)
+                region_count = self.state.named_src_edit_region_count.get(group_key)
+                if region_sum is None or region_count is None:
+                    continue
+                _accumulate(
+                    token_indices,
+                    region_sum,
+                    region_count,
+                    self.state.named_src_edit_region_apply_scales,
+                    self.state.named_src_edit_token_weight_mode,
+                    self.state.named_src_edit_token_weight_power,
+                )
+
+        # Named target-group capture used by SCOPE-style target intent maps.
+        if (
+            self.state.capture_named_tgt_edit_region
+            and self.state.named_tgt_edit_token_groups is not None
+            and self.state.named_tgt_edit_region_sum is not None
+            and self.state.named_tgt_edit_region_count is not None
+        ):
+            for group_key, token_indices in self.state.named_tgt_edit_token_groups.items():
+                region_sum = self.state.named_tgt_edit_region_sum.get(group_key)
+                region_count = self.state.named_tgt_edit_region_count.get(group_key)
+                if region_sum is None or region_count is None:
+                    continue
+                _accumulate(
+                    token_indices,
+                    region_sum,
+                    region_count,
+                    self.state.named_tgt_edit_region_apply_scales,
+                    "uniform",
+                    1.0,
+                )
 
     def _apply_attention_refinement(
         self, attn_weights: torch.Tensor, seq_lens: List[int]
@@ -579,6 +743,42 @@ class InfinityEditor:
         norm = InfinityEditor._normalize_token(token)
         return norm in {"</s>", "<s>", "<pad>"} or norm.startswith("<")
 
+    @staticmethod
+    def _is_function_token(token: str) -> bool:
+        """Check whether a token is a lightweight function word."""
+        norm = InfinityEditor._normalize_token(token)
+        return norm in {
+            "a",
+            "an",
+            "the",
+            "and",
+            "on",
+            "in",
+            "at",
+            "by",
+            "with",
+            "to",
+            "of",
+            "for",
+            "from",
+            "into",
+            "onto",
+            "over",
+            "under",
+            "near",
+            "beside",
+            "behind",
+            "around",
+            "through",
+            "sitting",
+            "standing",
+            "lying",
+            "dressed",
+            "wearing",
+            "holding",
+            "riding",
+        }
+
     def _tokenize_prompt(self, prompt: str) -> List[str]:
         """Tokenize a prompt into model tokens (excluding padding)."""
         # Use the text tokenizer to obtain the non-padded token list.
@@ -599,30 +799,11 @@ class InfinityEditor:
         self, source_prompt: str, target_prompt: str
     ) -> Tuple[List[int], List[int], List[str], List[str]]:
         """Compute diff-based edit indices for source and target prompts."""
-        # Align token sequences with a diff to identify edited positions.
-        import difflib
-
-        src_tokens = self._tokenize_prompt(source_prompt)
-        tgt_tokens = self._tokenize_prompt(target_prompt)
-
-        src_norm = [self._normalize_token(t) for t in src_tokens]
-        tgt_norm = [self._normalize_token(t) for t in tgt_tokens]
-
-        matcher = difflib.SequenceMatcher(a=src_norm, b=tgt_norm)
-        src_edit: Set[int] = set()
-        tgt_edit: Set[int] = set()
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag == "equal":
-                continue
-            src_edit.update(range(i1, i2))
-            tgt_edit.update(range(j1, j2))
-
-        src_edit_indices = [
-            i for i in sorted(src_edit) if not self._is_special_token(src_tokens[i])
-        ]
-        tgt_edit_indices = [
-            i for i in sorted(tgt_edit) if not self._is_special_token(tgt_tokens[i])
-        ]
+        layout = self._compute_edit_layout(source_prompt, target_prompt)
+        src_tokens = layout.source_tokens
+        tgt_tokens = layout.target_tokens
+        src_edit_indices = layout.get_source_operation_indices()
+        tgt_edit_indices = layout.get_target_operation_indices()
 
         if not src_edit_indices:
             src_edit_indices = [
@@ -667,6 +848,160 @@ class InfinityEditor:
                 tgt_to_src[j] = src_idx
 
         return tgt_to_src
+
+    @staticmethod
+    def _group_tokens_to_text(tokens: List[str], token_indices: List[int]) -> str:
+        """Convert token indices into a compact human-readable text span."""
+        normalized_tokens = [
+            InfinityEditor._normalize_token(tokens[token_idx])
+            for token_idx in token_indices
+            if 0 <= token_idx < len(tokens)
+        ]
+        normalized_tokens = [token for token in normalized_tokens if token]
+        return " ".join(normalized_tokens)
+
+    def _build_prompt_token_group(
+        self,
+        *,
+        key: str,
+        role: str,
+        prompt_side: str,
+        tokens: List[str],
+        token_indices: List[int],
+    ) -> Optional[PromptTokenGroup]:
+        """Build one prompt token group after filtering special tokens."""
+        valid_indices = [
+            token_idx
+            for token_idx in token_indices
+            if 0 <= token_idx < len(tokens) and not self._is_special_token(tokens[token_idx])
+        ]
+        semantic_indices = [
+            token_idx
+            for token_idx in valid_indices
+            if not self._is_function_token(tokens[token_idx])
+        ]
+        if semantic_indices:
+            valid_indices = semantic_indices
+        if not valid_indices:
+            return None
+        group_tokens = [tokens[token_idx] for token_idx in valid_indices]
+        return PromptTokenGroup(
+            key=key,
+            role=role,
+            prompt_side=prompt_side,
+            token_indices=valid_indices,
+            tokens=group_tokens,
+            text=self._group_tokens_to_text(tokens, valid_indices),
+        )
+
+    def _compute_edit_layout(self, source_prompt: str, target_prompt: str) -> PromptEditLayout:
+        """Compute an operation-aware prompt diff for SCOPE-style editing."""
+        import difflib
+
+        src_tokens = self._tokenize_prompt(source_prompt)
+        tgt_tokens = self._tokenize_prompt(target_prompt)
+        src_norm = [self._normalize_token(token) for token in src_tokens]
+        tgt_norm = [self._normalize_token(token) for token in tgt_tokens]
+
+        preserved_groups: List[PromptTokenGroup] = []
+        replace_pairs: List[Tuple[PromptTokenGroup, PromptTokenGroup]] = []
+        insert_groups: List[PromptTokenGroup] = []
+        delete_groups: List[PromptTokenGroup] = []
+        preserve_idx = 0
+        replace_idx = 0
+        insert_idx = 0
+        delete_idx = 0
+
+        matcher = difflib.SequenceMatcher(a=src_norm, b=tgt_norm)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                preserved_group = self._build_prompt_token_group(
+                    key=f"preserve_{preserve_idx}",
+                    role="preserve",
+                    prompt_side="source",
+                    tokens=src_tokens,
+                    token_indices=list(range(i1, i2)),
+                )
+                if preserved_group is not None:
+                    preserved_groups.append(preserved_group)
+                    preserve_idx += 1
+                continue
+            if tag == "replace":
+                src_group = self._build_prompt_token_group(
+                    key=f"replace_src_{replace_idx}",
+                    role="replace_source",
+                    prompt_side="source",
+                    tokens=src_tokens,
+                    token_indices=list(range(i1, i2)),
+                )
+                tgt_group = self._build_prompt_token_group(
+                    key=f"replace_tgt_{replace_idx}",
+                    role="replace_target",
+                    prompt_side="target",
+                    tokens=tgt_tokens,
+                    token_indices=list(range(j1, j2)),
+                )
+                if src_group is not None and tgt_group is not None:
+                    replace_pairs.append((src_group, tgt_group))
+                    replace_idx += 1
+                    continue
+                if src_group is not None:
+                    delete_groups.append(
+                        PromptTokenGroup(
+                            key=f"delete_{delete_idx}",
+                            role="delete",
+                            prompt_side=src_group.prompt_side,
+                            token_indices=src_group.token_indices,
+                            tokens=src_group.tokens,
+                            text=src_group.text,
+                        )
+                    )
+                    delete_idx += 1
+                if tgt_group is not None:
+                    insert_groups.append(
+                        PromptTokenGroup(
+                            key=f"insert_{insert_idx}",
+                            role="insert",
+                            prompt_side=tgt_group.prompt_side,
+                            token_indices=tgt_group.token_indices,
+                            tokens=tgt_group.tokens,
+                            text=tgt_group.text,
+                        )
+                    )
+                    insert_idx += 1
+                continue
+            if tag == "delete":
+                delete_group = self._build_prompt_token_group(
+                    key=f"delete_{delete_idx}",
+                    role="delete",
+                    prompt_side="source",
+                    tokens=src_tokens,
+                    token_indices=list(range(i1, i2)),
+                )
+                if delete_group is not None:
+                    delete_groups.append(delete_group)
+                    delete_idx += 1
+                continue
+            if tag == "insert":
+                insert_group = self._build_prompt_token_group(
+                    key=f"insert_{insert_idx}",
+                    role="insert",
+                    prompt_side="target",
+                    tokens=tgt_tokens,
+                    token_indices=list(range(j1, j2)),
+                )
+                if insert_group is not None:
+                    insert_groups.append(insert_group)
+                    insert_idx += 1
+
+        return PromptEditLayout(
+            source_tokens=src_tokens,
+            target_tokens=tgt_tokens,
+            preserved_groups=preserved_groups,
+            replace_pairs=replace_pairs,
+            insert_groups=insert_groups,
+            delete_groups=delete_groups,
+        )
 
     def _ensure_attention_refinement_wrapped(self) -> None:
         """Ensure cross-attention modules are wrapped for refinement."""
@@ -770,6 +1105,18 @@ class InfinityEditor:
         state.tgt_edit_region_apply_scales = None
         state.tgt_edit_region_sum = None
         state.tgt_edit_region_count = None
+        state.capture_named_src_edit_region = False
+        state.named_src_edit_token_groups = None
+        state.named_src_edit_token_weight_mode = "uniform"
+        state.named_src_edit_token_weight_power = 1.0
+        state.named_src_edit_region_apply_scales = None
+        state.named_src_edit_region_sum = None
+        state.named_src_edit_region_count = None
+        state.capture_named_tgt_edit_region = False
+        state.named_tgt_edit_token_groups = None
+        state.named_tgt_edit_region_apply_scales = None
+        state.named_tgt_edit_region_sum = None
+        state.named_tgt_edit_region_count = None
 
     def _prepare_edit_region_capture(
         self,
@@ -834,6 +1181,81 @@ class InfinityEditor:
         if state.apply_batch_indices is None:
             state.apply_batch_indices = apply_batch_indices
 
+    def _prepare_named_src_edit_region_capture(
+        self,
+        scale_schedule: List[Tuple[int, int, int]],
+        named_token_groups: Dict[str, List[int]],
+        max_resolution: int,
+        apply_batch_indices: List[int],
+        token_weight_mode: str = "uniform",
+        token_weight_power: float = 1.0,
+    ) -> None:
+        """Prepare per-scale source-side capture for multiple named token groups."""
+        if not named_token_groups:
+            return
+        self._ensure_attention_refinement_wrapped()
+        state = self._attn_refine_state
+        state.scale_schedule = scale_schedule
+        state.capture_named_src_edit_region = True
+        state.named_src_edit_token_groups = {
+            group_key: list(token_indices)
+            for group_key, token_indices in named_token_groups.items()
+        }
+        if token_weight_mode not in ("uniform", "saliency"):
+            raise ValueError(
+                f"Invalid token_weight_mode: {token_weight_mode!r}. "
+                "Expected 'uniform' or 'saliency'."
+            )
+        if token_weight_power <= 0:
+            raise ValueError(f"token_weight_power must be positive, got {token_weight_power}")
+        state.named_src_edit_token_weight_mode = token_weight_mode
+        state.named_src_edit_token_weight_power = float(token_weight_power)
+        state.apply_batch_indices = apply_batch_indices
+        state.named_src_edit_region_apply_scales = [
+            max(pn[1], pn[2]) <= max_resolution for pn in scale_schedule
+        ]
+        state.named_src_edit_region_sum = {
+            group_key: [None for _ in scale_schedule]
+            for group_key in named_token_groups
+        }
+        state.named_src_edit_region_count = {
+            group_key: [0 for _ in scale_schedule]
+            for group_key in named_token_groups
+        }
+
+    def _prepare_named_tgt_edit_region_capture(
+        self,
+        scale_schedule: List[Tuple[int, int, int]],
+        named_token_groups: Dict[str, List[int]],
+        max_resolution: int,
+        apply_batch_indices: List[int],
+    ) -> None:
+        """Prepare per-scale target-side capture for multiple named token groups."""
+        if not named_token_groups:
+            return
+        self._ensure_attention_refinement_wrapped()
+        state = self._attn_refine_state
+        state.capture_named_tgt_edit_region = True
+        state.named_tgt_edit_token_groups = {
+            group_key: list(token_indices)
+            for group_key, token_indices in named_token_groups.items()
+        }
+        state.named_tgt_edit_region_apply_scales = [
+            max(pn[1], pn[2]) <= max_resolution for pn in scale_schedule
+        ]
+        state.named_tgt_edit_region_sum = {
+            group_key: [None for _ in scale_schedule]
+            for group_key in named_token_groups
+        }
+        state.named_tgt_edit_region_count = {
+            group_key: [0 for _ in scale_schedule]
+            for group_key in named_token_groups
+        }
+        if state.scale_schedule is None:
+            state.scale_schedule = scale_schedule
+        if state.apply_batch_indices is None:
+            state.apply_batch_indices = apply_batch_indices
+
     def _finalize_edit_region_capture(self) -> None:
         """Stop source edit-region accumulation while keeping captured maps."""
         if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
@@ -844,6 +1266,17 @@ class InfinityEditor:
         state.edit_region_apply_scales = None
         state.edit_token_weight_mode = "uniform"
         state.edit_token_weight_power = 1.0
+
+    def _finalize_named_src_edit_region_capture(self) -> None:
+        """Stop named source-group accumulation while keeping captured maps."""
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return
+        state = self._attn_refine_state
+        state.capture_named_src_edit_region = False
+        state.named_src_edit_token_groups = None
+        state.named_src_edit_region_apply_scales = None
+        state.named_src_edit_token_weight_mode = "uniform"
+        state.named_src_edit_token_weight_power = 1.0
 
     def _get_captured_edit_region_map(
         self,
@@ -918,6 +1351,61 @@ class InfinityEditor:
         if count <= 0:
             return None
         return (state.tgt_edit_region_sum[scale_idx] / float(count)).detach().clone()
+
+    @staticmethod
+    def _get_named_region_map_from_buffers(
+        region_sum: Optional[Dict[str, List[Optional[torch.Tensor]]]],
+        region_count: Optional[Dict[str, List[int]]],
+        group_key: str,
+        scale_idx: int,
+    ) -> Optional[torch.Tensor]:
+        """Read one named capture map from the stored accumulation buffers."""
+        if region_sum is None or region_count is None:
+            return None
+        group_sum = region_sum.get(group_key)
+        group_count = region_count.get(group_key)
+        if group_sum is None or group_count is None:
+            return None
+        if scale_idx >= len(group_sum):
+            return None
+        if group_sum[scale_idx] is None:
+            return None
+        count = group_count[scale_idx]
+        if count <= 0:
+            return None
+        return (group_sum[scale_idx] / float(count)).detach().clone()
+
+    def _get_captured_named_src_edit_region_map(
+        self,
+        group_key: str,
+        scale_idx: int,
+    ) -> Optional[torch.Tensor]:
+        """Return one captured source-side named-group attention map."""
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return None
+        state = self._attn_refine_state
+        return self._get_named_region_map_from_buffers(
+            state.named_src_edit_region_sum,
+            state.named_src_edit_region_count,
+            group_key,
+            scale_idx,
+        )
+
+    def _get_captured_named_tgt_edit_region_map(
+        self,
+        group_key: str,
+        scale_idx: int,
+    ) -> Optional[torch.Tensor]:
+        """Return one captured target-side named-group attention map."""
+        if not hasattr(self, "_attn_refine_state") or self._attn_refine_state is None:
+            return None
+        state = self._attn_refine_state
+        return self._get_named_region_map_from_buffers(
+            state.named_tgt_edit_region_sum,
+            state.named_tgt_edit_region_count,
+            group_key,
+            scale_idx,
+        )
 
     @staticmethod
     def _compute_max_reassemble_scale(
