@@ -779,6 +779,35 @@ class InfinityEditor:
             "riding",
         }
 
+    @staticmethod
+    def _is_preserve_function_token(token: str) -> bool:
+        """Check whether a token is too weak to help preserved-region capture."""
+        norm = InfinityEditor._normalize_token(token)
+        return norm in {
+            "a",
+            "an",
+            "the",
+            "and",
+            "on",
+            "in",
+            "at",
+            "by",
+            "with",
+            "to",
+            "of",
+            "for",
+            "from",
+            "into",
+            "onto",
+            "over",
+            "under",
+            "near",
+            "beside",
+            "behind",
+            "around",
+            "through",
+        }
+
     def _tokenize_prompt(self, prompt: str) -> List[str]:
         """Tokenize a prompt into model tokens (excluding padding)."""
         # Use the text tokenizer to obtain the non-padded token list.
@@ -878,7 +907,11 @@ class InfinityEditor:
         semantic_indices = [
             token_idx
             for token_idx in valid_indices
-            if not self._is_function_token(tokens[token_idx])
+            if not (
+                self._is_preserve_function_token(tokens[token_idx])
+                if role == "preserve"
+                else self._is_function_token(tokens[token_idx])
+            )
         ]
         if semantic_indices:
             valid_indices = semantic_indices
