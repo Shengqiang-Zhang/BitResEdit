@@ -12,6 +12,7 @@ source and target distributions respectively.
 
 Methods:
 - DCRE: Dual-Codebook Residual Editing (base residual method)
+- DCREScope: DCRE with SCOPE source-conditioned gating
 - ECB: Expected Code Blending (probability-weighted expected codes)
 - GBG: Gaussian-Blurred Gate Fusion (DCRE with spatial smoothing)
 - FDRI: Frequency-Domain Residual Injection (frequency-band-aware editing)
@@ -19,6 +20,7 @@ Methods:
 """
 
 from .dcre import DCRE
+from .dcre_scope import DCREScope
 from .ecb import ECB
 from .fdri import FDRI
 from .gbg import GBG
@@ -28,6 +30,7 @@ from .sfde import SFDE
 __all__ = [
     "ResidualEditor",
     "DCRE",
+    "DCREScope",
     "ECB",
     "FDRI",
     "GBG",

@@ -30,6 +30,7 @@ __all__ = [
     "EditCache",
     # Backward-compatible re-exports (canonical home: ResidualEdit)
     "DCRE",
+    "DCREScope",
     "ECB",
     "FDRI",
     "GBG",
@@ -50,6 +51,7 @@ __version__ = "0.1.0"
 # ---------------------------------------------------------------------------
 _RESIDUAL_EDIT_NAMES = {
     "DCRE": ("ResidualEdit.dcre", "DCRE"),
+    "DCREScope": ("ResidualEdit.dcre_scope", "DCREScope"),
     "ECB": ("ResidualEdit.ecb", "ECB"),
     "FDRI": ("ResidualEdit.fdri", "FDRI"),
     "GBG": ("ResidualEdit.gbg", "GBG"),
