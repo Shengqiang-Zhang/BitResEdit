@@ -806,6 +806,13 @@ class InfinityEditor:
             "behind",
             "around",
             "through",
+            "photo",
+            "image",
+            "picture",
+            "portrait",
+            "illustration",
+            "shot",
+            "scene",
         }
 
     def _tokenize_prompt(self, prompt: str) -> List[str]:
@@ -902,7 +909,11 @@ class InfinityEditor:
         valid_indices = [
             token_idx
             for token_idx in token_indices
-            if 0 <= token_idx < len(tokens) and not self._is_special_token(tokens[token_idx])
+            if (
+                0 <= token_idx < len(tokens)
+                and not self._is_special_token(tokens[token_idx])
+                and self._normalize_token(tokens[token_idx]) != ""
+            )
         ]
         semantic_indices = [
             token_idx
@@ -915,6 +926,8 @@ class InfinityEditor:
         ]
         if semantic_indices:
             valid_indices = semantic_indices
+        elif role == "preserve":
+            return None
         if not valid_indices:
             return None
         group_tokens = [tokens[token_idx] for token_idx in valid_indices]
