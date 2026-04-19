@@ -173,6 +173,64 @@ def create_editor(
             device=device,
             dtype=dtype,
         )
+    elif method == "dcre_scope":
+        # Source-conditioned DCRE variant that uses SCOPE spatial gating
+        # (replace/insert/delete masks) on top of the DCRE residual flow.
+        from ResidualEdit.dcre_scope import DCREScope
+
+        dcre_cfg = cfg.edit
+        return DCREScope(
+            model=infinity,
+            vae=vae,
+            text_encoder=text_encoder,
+            text_tokenizer=text_tokenizer,
+            device=device,
+            dtype=dtype,
+            # Core DCRE gating params shared with dcre
+            gate_temperature=dcre_cfg.get("gate_temperature", 5.0),
+            gate_bias=dcre_cfg.get("gate_bias", 0.0),
+            residual_scale=dcre_cfg.get("residual_scale", 1.0),
+            cross_attn_mask_quantile=dcre_cfg.get("cross_attn_mask_quantile", 0.75),
+            cross_attn_mask_max_resolution=dcre_cfg.get("cross_attn_mask_max_resolution", 64),
+            cross_attn_keep_components=dcre_cfg.get("cross_attn_keep_components", 1),
+            cross_attn_mask_mode=dcre_cfg.get("cross_attn_mask_mode", "composite"),
+            cross_attn_constraint_method=dcre_cfg.get("cross_attn_constraint_method", "quantile_lcc"),
+            cross_attn_head_topk=dcre_cfg.get("cross_attn_head_topk", 4),
+            cross_attn_layer_weight_power=dcre_cfg.get("cross_attn_layer_weight_power", 1.0),
+            cross_attn_hysteresis_high_quantile=dcre_cfg.get("cross_attn_hysteresis_high_quantile", 0.85),
+            cross_attn_hysteresis_low_quantile=dcre_cfg.get("cross_attn_hysteresis_low_quantile", 0.6),
+            cross_attn_token_saliency_power=dcre_cfg.get("cross_attn_token_saliency_power", 1.0),
+            cross_attn_scale_consistency_ema=dcre_cfg.get("cross_attn_scale_consistency_ema", 0.6),
+            composite_blur_kernel=dcre_cfg.get("composite_blur_kernel", 5),
+            composite_blur_sigma=dcre_cfg.get("composite_blur_sigma", 2.0),
+            soft_mask_temperature=dcre_cfg.get("soft_mask_temperature", 10.0),
+            soft_mask_threshold=dcre_cfg.get("soft_mask_threshold", 0.5),
+            elastic_gating_alpha=dcre_cfg.get("elastic_gating_alpha", 1.0),
+            elastic_gating_alpha_decay=dcre_cfg.get("elastic_gating_alpha_decay", False),
+            elastic_gating_max_resolution=dcre_cfg.get("elastic_gating_max_resolution", 64),
+            elastic_gating_src_suppression_beta=dcre_cfg.get("elastic_gating_src_suppression_beta", 0.0),
+            elastic_gating_min_gate=dcre_cfg.get("elastic_gating_min_gate", 0.0),
+            elastic_gating_min_gate_coarse=dcre_cfg.get("elastic_gating_min_gate_coarse", 0.0),
+            elastic_gating_coarse_cutoff=dcre_cfg.get("elastic_gating_coarse_cutoff", 2),
+            elastic_gating_partial_freeze_scale=dcre_cfg.get("elastic_gating_partial_freeze_scale", 0.0),
+            elastic_tgt_mask_method=dcre_cfg.get("elastic_tgt_mask_method", "sigmoid"),
+            elastic_tgt_mask_blur_kernel=dcre_cfg.get("elastic_tgt_mask_blur_kernel", 0),
+            elastic_tgt_mask_blur_sigma=dcre_cfg.get("elastic_tgt_mask_blur_sigma", 0.0),
+            elastic_tgt_mask_power=dcre_cfg.get("elastic_tgt_mask_power", 1.0),
+            elastic_gate_aggregate_method=dcre_cfg.get("elastic_gate_aggregate_method", "max"),
+            elastic_gate_scale_topk=dcre_cfg.get("elastic_gate_scale_topk", 0),
+            elastic_gate_consensus_threshold=dcre_cfg.get("elastic_gate_consensus_threshold", 0.5),
+            elastic_gate_tgt_blend=dcre_cfg.get("elastic_gate_tgt_blend", 0.0),
+            # SCOPE-specific hyperparameters
+            scope_enabled=dcre_cfg.get("scope_enabled", True),
+            scope_feature_blend=dcre_cfg.get("scope_feature_blend", 0.5),
+            scope_preserve_strength=dcre_cfg.get("scope_preserve_strength", 1.0),
+            scope_support_dilation_kernel=dcre_cfg.get("scope_support_dilation_kernel", 9),
+            scope_grounding_enabled=dcre_cfg.get("scope_grounding_enabled", True),
+            scope_grounding_model_name=dcre_cfg.get("scope_grounding_model_name", "google/owlvit-base-patch32"),
+            scope_grounding_threshold=dcre_cfg.get("scope_grounding_threshold", 0.01),
+            scope_grounding_blend=dcre_cfg.get("scope_grounding_blend", 0.65),
+        )
     elif method == "dcre":
         from ResidualEdit.dcre import DCRE
 
@@ -243,7 +301,7 @@ def create_editor(
         )
     else:
         raise ValueError(
-            f"Unknown editing method: {method}. Supported: aredit, avsi_robust, sfde, csas, dcre, isrr, pmc_mpt"
+            f"Unknown editing method: {method}. Supported: aredit, avsi_robust, sfde, csas, dcre, dcre_scope, isrr, pmc_mpt"
         )
 
 
@@ -315,6 +373,30 @@ def call_edit_image(
             freeze_background_until=edit_cfg.get("freeze_background_until", None),
         )
     elif method == "dcre":
+        return editor.edit_image(
+            image=image,
+            source_prompt=source_prompt,
+            target_prompt=target_prompt,
+            cfg=edit_cfg.cfg,
+            tau=edit_cfg.tau,
+            top_k=edit_cfg.top_k,
+            top_p=edit_cfg.top_p,
+            gamma=edit_cfg.gamma,
+            negative_prompt=edit_cfg.get("negative_prompt", ""),
+            seed=cfg.runtime.seed,
+            scale_schedule=scale_schedule,
+            gt_mask=gt_mask,
+            use_gt_mask_for_editing=edit_cfg.get("use_gt_mask", False),
+            return_intermediates=return_intermediates,
+            gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
+            gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
+            gt_mask_blur_sigma=edit_cfg.get("gt_mask_blur_sigma", None),
+        )
+    elif method == "dcre_scope":
+        # DCREScope signature matches DCRE with additional SCOPE state kept on
+        # the editor instance (already set in create_editor). Always request
+        # intermediates when the caller wants them so we can persist the
+        # final replacement gate.
         return editor.edit_image(
             image=image,
             source_prompt=source_prompt,

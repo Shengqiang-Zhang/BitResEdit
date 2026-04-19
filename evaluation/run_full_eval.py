@@ -351,6 +351,7 @@ def _build_hydra_cfg(
     method: str,
     device: str = "cuda:0",
     edit_overrides: Optional[Dict[str, Any]] = None,
+    runtime_seed: Optional[int] = None,
 ) -> Any:
     """Build an OmegaConf config that mirrors the Hydra YAML defaults.
 
@@ -360,6 +361,7 @@ def _build_hydra_cfg(
         edit_overrides: Optional dict of ``cfg.edit`` overrides.
             Values are raw strings; they are cast to match the existing
             config field type (or auto-cast for new keys).
+        runtime_seed: Optional override for ``cfg.runtime.seed`` (inference seed).
     """
     from omegaconf import OmegaConf
 
@@ -373,6 +375,8 @@ def _build_hydra_cfg(
     cfg = OmegaConf.merge(base, {"model": model_cfg, "edit": edit_cfg, "logging": logging_cfg})
     cfg.method = method
     cfg.runtime.device = device
+    if runtime_seed is not None:
+        cfg.runtime.seed = int(runtime_seed)
     # Disable wandb entirely
     cfg.logging.mode = "disabled"
 
@@ -394,6 +398,7 @@ def worker_inference(
     worker_idx: int,
     total_workers: int,
     edit_overrides: Optional[Dict[str, Any]] = None,
+    runtime_seed: Optional[int] = None,
     progress_counter=None,
     ready_counter=None,
 ) -> Tuple[int, int, int, float]:
@@ -402,7 +407,12 @@ def worker_inference(
 
     from omegaconf import OmegaConf
 
-    cfg = _build_hydra_cfg(method, device="cuda:0", edit_overrides=edit_overrides)
+    cfg = _build_hydra_cfg(
+        method,
+        device="cuda:0",
+        edit_overrides=edit_overrides,
+        runtime_seed=runtime_seed,
+    )
 
     logger.info(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
     logger.info(f"[Worker {worker_idx}/{total_workers}] Processing {len(items)} images")
@@ -456,16 +466,26 @@ def worker_inference(
             scale_schedule = get_scale_schedule_from_resolution(img_h, img_w, pn=cfg.runtime.pn)
             scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
 
-            # Load GT mask if mask data exists
+            # Load GT mask if mask data exists. DCREScope uses the mask for
+            # overlap statistics even when it does not apply it as the edit
+            # gate, so we decode it whenever the annotation provides one.
             gt_mask = None
-            if method in (
-                "aredit",
-                "sfde",
-                "csas",
-                "dcre",
-                "isrr",
-                "pmc_mpt",
-            ) and cfg.edit.get("use_gt_mask", False):
+            needs_gt_mask = (
+                method == "dcre_scope"
+                or (
+                    method
+                    in (
+                        "aredit",
+                        "sfde",
+                        "csas",
+                        "dcre",
+                        "isrr",
+                        "pmc_mpt",
+                    )
+                    and cfg.edit.get("use_gt_mask", False)
+                )
+            )
+            if needs_gt_mask:
                 mask_rle = item.get("mask")
                 if mask_rle is not None:
                     edit_mask = mask_decode(mask_rle, image_shape=(img_h, img_w))
@@ -492,6 +512,51 @@ def worker_inference(
             save_image(edited_image, str(output_image_path))
             processed += 1
             tracker.advance()
+
+            # Persist the final replacement gate and GT mask for dcre_scope so
+            # downstream reports can render them as stand-alone PNGs.
+            if method == "dcre_scope" and intermediates is not None:
+                try:
+                    scope_dir = output_path / "scope_assets" / Path(image_path).parent / Path(image_path).stem
+                    scope_dir.mkdir(parents=True, exist_ok=True)
+
+                    gates = intermediates.get("gates", [])
+                    replace_masks = intermediates.get("scope_replace_masks_upsampled", [])
+                    final_gate_np = None
+                    # Prefer the SCOPE replace mask when available (captures the
+                    # semantics of the replacement region); fall back to the
+                    # composed final gate otherwise.
+                    for mask_list in (replace_masks, gates):
+                        for m in reversed(mask_list):
+                            if m is not None:
+                                arr = m.detach().float().cpu().numpy()
+                                arr = np.squeeze(arr)
+                                while arr.ndim > 2:
+                                    arr = arr[0]
+                                if arr.ndim == 1:
+                                    side = int(np.sqrt(arr.size))
+                                    if side * side == arr.size:
+                                        arr = arr.reshape(side, side)
+                                if arr.ndim == 2:
+                                    final_gate_np = np.clip(arr.astype(np.float32), 0.0, 1.0)
+                                    break
+                        if final_gate_np is not None:
+                            break
+
+                    if final_gate_np is not None:
+                        gate_pil = Image.fromarray((final_gate_np * 255).astype(np.uint8), mode="L")
+                        gate_pil = gate_pil.resize((img_w, img_h), Image.BILINEAR)
+                        gate_pil.save(str(scope_dir / "final_replacement_gate.png"))
+
+                    if gt_mask is not None:
+                        gt_np = gt_mask.detach().float().cpu().numpy()
+                        gt_np = np.squeeze(gt_np)
+                        if gt_np.ndim == 2:
+                            gt_pil = Image.fromarray((np.clip(gt_np, 0, 1) * 255).astype(np.uint8), mode="L")
+                            gt_pil = gt_pil.resize((img_w, img_h), Image.NEAREST)
+                            gt_pil.save(str(scope_dir / "gt_mask.png"))
+                except Exception as scope_err:
+                    logger.warning(f"Failed to save scope assets for {key}: {scope_err}")
 
             if not save_scale_images:
                 continue
@@ -599,6 +664,7 @@ def run_inference(
     edit_overrides: Optional[Dict[str, Any]] = None,
     num_workers: Optional[int] = None,
     worker_timeout_s: Optional[float] = None,
+    runtime_seed: Optional[int] = None,
 ) -> None:
     """Dispatch inference across GPUs.
 
@@ -637,6 +703,7 @@ def run_inference(
                     i + 1,
                     actual_workers,
                     edit_overrides,
+                    runtime_seed,
                 )
             )
 
@@ -1045,7 +1112,7 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
 # ===================================================================
 
 
-VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "isrr", "pmc_mpt"}
+VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "dcre_scope", "isrr", "pmc_mpt"}
 
 
 def _completed_evaluation_artifacts(output_dir: Path) -> Dict[str, Path]:
@@ -1120,6 +1187,16 @@ def parse_args() -> argparse.Namespace:
         help="Seed for deterministic sampling (default: 42)",
     )
     parser.add_argument(
+        "--runtime-seed",
+        type=int,
+        default=None,
+        help=(
+            "Override cfg.runtime.seed (the inference seed passed to the editor). "
+            "When None, cfg.runtime.seed from the yaml is used (default: 42). "
+            "Use this to quantify inference-seed variance across otherwise identical runs."
+        ),
+    )
+    parser.add_argument(
         "--skip-inference",
         action="store_true",
         help="Skip editing, only evaluate existing results",
@@ -1162,11 +1239,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--worker-timeout-s",
         type=float,
-        default=180.0,
+        default=3600.0,
         help=(
             "Timeout in seconds for each multiprocessing stage (worker "
             "loading/progress/result collection). If exceeded, pending "
-            "workers are reported and the run fails fast. Default: 180."
+            "workers are reported and the run fails fast. Default: 3600."
         ),
     )
     parser.add_argument(
@@ -1176,6 +1253,16 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Run on a single specific example by its annotation key "
             "(e.g. '000000000010'). Overrides --num-samples and sampling."
+        ),
+    )
+    parser.add_argument(
+        "--categories",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated PIE-Bench editing_type_id values to keep "
+            "(e.g. '1,4,5,6,7,8,9' for the seven change categories). "
+            "Default: keep all categories."
         ),
     )
     return parser.parse_args()
@@ -1216,6 +1303,7 @@ def run_single_method(
             edit_overrides=getattr(args, "_edit_overrides_dict", None),
             num_workers=num_workers,
             worker_timeout_s=args.worker_timeout_s,
+            runtime_seed=getattr(args, "runtime_seed", None),
         )
     else:
         logger.info("\n[Inference] Skipped (--skip-inference)")
@@ -1394,6 +1482,8 @@ def main() -> None:
     logger.info(f"  Output:     {base_output_dir}")
     logger.info(f"  Samples:    {args.num_samples or 'all'}")
     logger.info(f"  Seed:       {args.seed}")
+    if getattr(args, "runtime_seed", None) is not None:
+        logger.info(f"  Runtime seed override: {args.runtime_seed}")
     logger.info(f"  Skip infer: {args.skip_inference}")
     logger.info(f"  Worker timeout (s): {args.worker_timeout_s if args.worker_timeout_s is not None else 'disabled'}")
     if edit_overrides:
@@ -1409,6 +1499,19 @@ def main() -> None:
     with open(mapping_path) as f:
         annotation_file = json.load(f)
     logger.info(f"Loaded {len(annotation_file)} annotations")
+
+    # Optional category filter keeps only the requested editing_type_id values
+    # so downstream sampling, inference, and evaluation skip the rest.
+    if args.categories:
+        wanted = {c.strip() for c in args.categories.split(",") if c.strip()}
+        before = len(annotation_file)
+        annotation_file = {
+            k: v for k, v in annotation_file.items() if str(v.get("editing_type_id")) in wanted
+        }
+        logger.info(
+            f"  Category filter: kept {len(annotation_file)}/{before} annotations "
+            f"(categories={sorted(wanted)})"
+        )
 
     # Select examples: single key or sampled set
     if args.example_key is not None:

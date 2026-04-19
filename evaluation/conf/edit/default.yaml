@@ -55,3 +55,14 @@ elastic_gate_aggregate_method: max  # Aggregate elastic gate across scales: max/
 elastic_gate_scale_topk: 0  # Number of scales for topk_mean (0 => half of scales)
 elastic_gate_consensus_threshold: 0.5  # Per-scale activation threshold for consensus aggregation
 elastic_gate_tgt_blend: 0.0  # Blend aggregate gate with target-attn aggregate (0..1)
+
+# DCREScope-only hyperparameters (source-conditioned SCOPE gating)
+scope_enabled: true  # Toggle SCOPE support computation / gating entirely
+scope_feature_blend: 0.5  # Blend between attention-based and feature-similarity supports
+scope_preserve_strength: 1.0  # Preservation push strength outside replace/insert supports
+scope_support_dilation_kernel: 9  # Dilation kernel for source-conditioned supports
+scope_grounding_enabled: true  # Use OWL-ViT grounding to refine source supports
+scope_grounding_model_name: google/owlvit-base-patch32  # HF id for the grounding model
+scope_grounding_threshold: 0.01  # Minimum grounding score to accept a box
+scope_grounding_blend: 0.65  # Blend weight between attention support and grounded box
+use_gt_mask: false  # When true, the editor uses the GT mask as the hard edit gate
