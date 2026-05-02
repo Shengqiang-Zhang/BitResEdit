@@ -56,6 +56,22 @@ elastic_gate_scale_topk: 0  # Number of scales for topk_mean (0 => half of scale
 elastic_gate_consensus_threshold: 0.5  # Per-scale activation threshold for consensus aggregation
 elastic_gate_tgt_blend: 0.0  # Blend aggregate gate with target-attn aggregate (0..1)
 
+# GeoCFG-Cluster Component A: source-negative AR-CFG (DCRE-only)
+arcfg_eta: 0.0  # Negative-source coefficient η_0 (set > 0 to enable AR-CFG)
+arcfg_eta_anneal_schedule: linear_decay  # none | linear_decay | cosine_decay
+arcfg_eta_clamp: 5.0  # L∞ clamp on the deviation of guided logits from target logits
+arcfg_neutral_prefix_source_forward: true  # Use Pass-1 cached source logits (clean source-prefix forward)
+arcfg_non_shared_tokens_only: true  # Restrict negative source term to gate-active positions
+arcfg_position_threshold: 0.0  # Gate threshold above which a position counts as "edit region"
+
+# GeoCFG-Cluster Component B: MBT-Cluster cube-graph boundary transport (DCRE-only)
+mbt_cluster_enabled: false  # Toggle the per-bit cube-vertex flip schedule
+mbt_cluster_block_size: 4  # Spatial block size that shares per-bit flip times τ
+mbt_density_table_path: ""  # Path to the offline LFQ codeword density table (.pt). Empty => no restriction.
+mbt_density_top_frac: 1.0  # Keep top-frac high-density bits in (0, 1]; 1.0 disables the restriction
+mbt_antithetic_pairing: false  # Antithetic pairing within blocks for variance reduction
+mbt_boundary_eps: 0.0  # Width of the strict-source / strict-target band [0, 0.5)
+
 # DCREScope-only hyperparameters (source-conditioned SCOPE gating)
 scope_enabled: true  # Toggle SCOPE support computation / gating entirely
 scope_feature_blend: 0.5  # Blend between attention-based and feature-similarity supports

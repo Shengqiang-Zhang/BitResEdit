@@ -276,6 +276,22 @@ def create_editor(
             elastic_gate_scale_topk=dcre_cfg.get("elastic_gate_scale_topk", 0),
             elastic_gate_consensus_threshold=dcre_cfg.get("elastic_gate_consensus_threshold", 0.5),
             elastic_gate_tgt_blend=dcre_cfg.get("elastic_gate_tgt_blend", 0.0),
+            # GeoCFG-Cluster Component A
+            arcfg_eta=dcre_cfg.get("arcfg_eta", 0.0),
+            arcfg_eta_anneal_schedule=dcre_cfg.get("arcfg_eta_anneal_schedule", "linear_decay"),
+            arcfg_eta_clamp=dcre_cfg.get("arcfg_eta_clamp", 5.0),
+            arcfg_neutral_prefix_source_forward=dcre_cfg.get(
+                "arcfg_neutral_prefix_source_forward", True
+            ),
+            arcfg_non_shared_tokens_only=dcre_cfg.get("arcfg_non_shared_tokens_only", True),
+            arcfg_position_threshold=dcre_cfg.get("arcfg_position_threshold", 0.0),
+            # GeoCFG-Cluster Component B
+            mbt_cluster_enabled=dcre_cfg.get("mbt_cluster_enabled", False),
+            mbt_cluster_block_size=dcre_cfg.get("mbt_cluster_block_size", 4),
+            mbt_density_table_path=dcre_cfg.get("mbt_density_table_path", ""),
+            mbt_density_top_frac=dcre_cfg.get("mbt_density_top_frac", 1.0),
+            mbt_antithetic_pairing=dcre_cfg.get("mbt_antithetic_pairing", False),
+            mbt_boundary_eps=dcre_cfg.get("mbt_boundary_eps", 0.0),
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR
