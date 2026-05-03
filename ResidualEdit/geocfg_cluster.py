@@ -675,10 +675,17 @@ def build_spatial_gate(
         raise ValueError(f"kappa_div must be non-negative, got {kappa_div}")
     js = _bernoulli_js_logodds(d_T, d_S)  # [B, P_k, D]
     js_kp = js.mean(dim=-1) if aggregate == "mean" else js.amax(dim=-1)
-    div_mask = (js_kp > float(kappa_div)).to(edit_gate.dtype)
-    gate = edit_gate * div_mask
+    # Use torch.where instead of arithmetic multiply: a NaN entry in
+    # ``edit_gate`` (e.g. from a degenerate sigmoid in the upstream gate
+    # computation) would otherwise propagate via ``0 * NaN = NaN`` into
+    # ``eta_kpb`` and corrupt the guided log-odds. ``apply_arcfg_logits``
+    # uses the same defensive pattern (see geocfg_cluster.py line ~138).
+    div_mask = js_kp > float(kappa_div)
+    zero_gate = torch.zeros_like(edit_gate)
+    gate = torch.where(div_mask, edit_gate, zero_gate)
     if alpha_attn is not None:
-        gate = gate * alpha_attn.to(gate.dtype).clamp(0.0, 1.0)
+        attn = alpha_attn.to(gate.dtype).clamp(0.0, 1.0)
+        gate = torch.where(div_mask, gate * attn, zero_gate)
     return gate.clamp(0.0, 1.0)
 
 
@@ -881,6 +888,10 @@ def apply_ep_ctarcfg(
     argmax_flip = ((d_g > 0) != (d_T_cfg > 0)).float().mean().item()
     mean_kl = bernoulli_kl_logodds(d_g.float(), d_T_cfg).mean().item()
     mean_prob_shift = (p_g - p_T_cfg).abs().mean().item()
+    # ``neg_direction_mode`` records which Δℓ_neg branch fired. The smoke
+    # test asserts ``"full_prompt"`` for cat-3 DELETE examples (plan
+    # §5.1.10(d) — verifying use_phrase_contrast=False alone is not enough,
+    # the actual logit slice must match the full-prompt direction).
     diag = {
         **tr_diag,
         "argmax_flip_rate": float(argmax_flip),
@@ -888,6 +899,7 @@ def apply_ep_ctarcfg(
         "mean_prob_shift": float(mean_prob_shift),
         "mean_eta_kpb": float(eta_f.mean().item()),
         "use_phrase_contrast": bool(use_phrase_contrast),
+        "neg_direction_mode": "phrase" if use_phrase_contrast else "full_prompt",
     }
     return d_g.to(target_dtype), diag
 

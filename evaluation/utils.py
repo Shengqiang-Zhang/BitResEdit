@@ -429,6 +429,12 @@ def call_edit_image(
             freeze_background_until=edit_cfg.get("freeze_background_until", None),
         )
     elif method == "dcre":
+        # GeoCFG-A2 (plan §3.1) requires cfg_insertion_layer == 0 so the
+        # per-prompt log-odds are cleanly recoverable from the head. Forward
+        # the model-config value explicitly here so a non-zero override in
+        # ``conf/model/<...>.yaml`` is caught by ``edit_image``'s precondition
+        # check rather than silently masked by the function default.
+        cfg_insertion_layer = int(cfg.model.get("cfg_insertion_layer", 0))
         return editor.edit_image(
             image=image,
             source_prompt=source_prompt,
@@ -441,6 +447,7 @@ def call_edit_image(
             negative_prompt=edit_cfg.get("negative_prompt", ""),
             seed=cfg.runtime.seed,
             scale_schedule=scale_schedule,
+            cfg_insertion_layer=cfg_insertion_layer,
             gt_mask=gt_mask,
             use_gt_mask_for_editing=edit_cfg.get("use_gt_mask", False),
             return_intermediates=return_intermediates,

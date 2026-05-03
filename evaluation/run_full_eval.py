@@ -448,6 +448,18 @@ def worker_inference(
     failed = 0
     total_time = 0.0
 
+    # GeoCFG-A2 (plan §4.6): reset the parser-fallback counters at the
+    # start of each worker so the strict-threshold check fires on this
+    # worker's slice in isolation, and only enforce it for the dcre
+    # editor that actually consumes the parser output.
+    arcfg_check_active = (
+        method == "dcre"
+        and getattr(editor, "arcfg_mode", "off") == "ep_ctarcfg"
+        and hasattr(editor, "check_arcfg_parser_fallback_threshold")
+    )
+    if arcfg_check_active and hasattr(editor, "reset_arcfg_parser_fallback_stats"):
+        editor.reset_arcfg_parser_fallback_stats()
+
     tracker = _ProgressTracker(
         total=len(items),
         description=f"[Worker {worker_idx}]",
@@ -540,6 +552,15 @@ def worker_inference(
             save_image(edited_image, str(output_image_path))
             processed += 1
             tracker.advance()
+
+            # GeoCFG-A2 (plan §4.6) parser-fallback abort. Called every
+            # 20 successfully-processed cat-0 examples so a broken data
+            # path (e.g. brackets stripped before the editor sees them)
+            # halts the run early instead of producing 700 corrupted
+            # results. The check is a no-op until cat-0 sample count
+            # reaches min_edits=20.
+            if arcfg_check_active and processed > 0 and processed % 20 == 0:
+                editor.check_arcfg_parser_fallback_threshold(min_edits=20)
 
             # Persist the final replacement gate and GT mask for dcre_scope so
             # downstream reports can render them as stand-alone PNGs.
@@ -638,6 +659,35 @@ def worker_inference(
             continue
 
     tracker.stop()
+
+    # Final GeoCFG-A2 fallback check at end of worker (catches the
+    # case where the worker chunk is < 20 cat-0 examples and the
+    # in-loop check above never fires).
+    if arcfg_check_active:
+        try:
+            editor.check_arcfg_parser_fallback_threshold(min_edits=20)
+        except RuntimeError as exc:
+            logger.error(
+                "[Worker %d] GeoCFG-A2 parser-fallback threshold exceeded "
+                "at end of worker: %s",
+                worker_idx,
+                exc,
+            )
+            raise
+        if hasattr(editor, "get_arcfg_parser_fallback_stats"):
+            stats = editor.get_arcfg_parser_fallback_stats()
+            logger.info(
+                "[Worker %d] GeoCFG-A2 parser fallback: %d/%d cat-0 "
+                "(%.1f%%), %d/%d total (%.1f%%)",
+                worker_idx,
+                int(stats["cat0_fallback"]),
+                int(stats["cat0_total"]),
+                stats["cat0_rate"] * 100,
+                int(stats["fallback"]),
+                int(stats["total"]),
+                stats["rate"] * 100,
+            )
+
     logger.info(
         f"\n[Worker {worker_idx}] Done: {processed} processed, {skipped} skipped, "
         f"{failed} failed, {total_time:.1f}s total"

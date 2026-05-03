@@ -266,6 +266,102 @@ def test_apply_ep_ctarcfg_zero_eta_returns_target_cfg() -> None:
     assert diag["argmax_flip_rate"] == 0.0
 
 
+def test_apply_ep_ctarcfg_signed_neg_positive_polarity() -> None:
+    """When source phrase pushes a bit's log-odds ABOVE target's, Δℓ_neg > 0.
+
+    Mirror of ``test_apply_ep_ctarcfg_signed_neg_direction``. A signed-and-not-
+    ReLU implementation must push the guided log-odds *toward 0* (away from
+    the source preference) when source > target. A ReLU-on-positive-only
+    implementation would also pass that test, so this complementary test
+    exercises the opposite polarity to fully falsify a one-sided clamp.
+    """
+    d_T = torch.tensor([[[-1.0]]])
+    d_null = torch.tensor([[[0.0]]])
+    d_S_edit = torch.tensor([[[-0.5]]])
+    d_T_phrase = torch.tensor([[[-2.0]]])
+    d_S_phrase = torch.tensor([[[2.0]]])  # source pushes toward 1 → Δℓ_neg > 0
+    eta = torch.ones_like(d_T)
+    d_g, _ = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=10.0,
+        l_inf_clamp=1e9,
+    )
+    # Δℓ_neg = 2 − (−2) = +4 ⇒ Δℓ_raw = Δℓ_T_cfg − 1.0 · (4 / 1) = Δℓ_T_cfg − 4
+    # so d_g must be << d_T_cfg (toward 0).
+    d_T_cfg = (d_T + 2.0 * (d_T - d_null)).item() / 1.0
+    assert d_g.item() < d_T_cfg - 3.0
+
+
+def test_apply_ep_ctarcfg_l_inf_clamp_fires() -> None:
+    """L∞ clamp caps |Δℓ_g − Δℓ_T_cfg| even when the KL bound permits more.
+
+    Construct a case where η is very large so the unprojected raw deviation
+    would blow past the L∞ clamp; assert the projection actually narrows it
+    to within the clamp tolerance (plan §3.8 secondary safety net).
+    """
+    d_T = torch.zeros(1, 1, 1)
+    d_null = torch.zeros(1, 1, 1)
+    d_S_edit = torch.zeros(1, 1, 1)
+    d_T_phrase = torch.tensor([[[0.0]]])
+    d_S_phrase = torch.tensor([[[10.0]]])  # Δℓ_neg = 10
+    eta = torch.full_like(d_T, 5.0)  # raw deviation = -50
+    clamp = 2.0
+    d_g, _ = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=1.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=1e9,  # KL bound disabled so only the L∞ net should fire
+        l_inf_clamp=clamp,
+    )
+    deviation = (d_g - d_T).abs().max().item()
+    assert deviation <= clamp + 1e-5, (
+        f"L∞ clamp did not fire: deviation {deviation:.4f} > clamp {clamp}"
+    )
+
+
+def test_apply_ep_ctarcfg_neg_direction_mode_diagnostic() -> None:
+    """``neg_direction_mode`` records which Δℓ_neg branch was used.
+
+    Smoke test §5.1.10(d) asserts cat-3 DELETE examples have
+    ``neg_direction_mode == 'full_prompt'``. This guards that the
+    diagnostic is wired through the helper.
+    """
+    d_T = torch.zeros(1, 2, 3)
+    d_null = torch.zeros_like(d_T)
+    d_S_edit = torch.zeros_like(d_T)
+    d_T_phrase = torch.zeros_like(d_T)
+    d_S_phrase = torch.zeros_like(d_T)
+    eta = torch.zeros_like(d_T)
+    _, diag_phrase = apply_ep_ctarcfg(
+        d_T=d_T, d_null=d_null, d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase, d_S_phrase=d_S_phrase,
+        cfg_scale=1.0, eta_kpb=eta, tau=1.0,
+        use_phrase_contrast=True, kl_delta=0.3, l_inf_clamp=5.0,
+    )
+    _, diag_full = apply_ep_ctarcfg(
+        d_T=d_T, d_null=d_null, d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase, d_S_phrase=d_S_phrase,
+        cfg_scale=1.0, eta_kpb=eta, tau=1.0,
+        use_phrase_contrast=False, kl_delta=0.3, l_inf_clamp=5.0,
+    )
+    assert diag_phrase["neg_direction_mode"] == "phrase"
+    assert diag_full["neg_direction_mode"] == "full_prompt"
+
+
 # --- §5.1.8: edit-phrase parser unit tests -----------------------------------
 
 
