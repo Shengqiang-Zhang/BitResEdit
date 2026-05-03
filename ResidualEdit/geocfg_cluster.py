@@ -10,6 +10,13 @@ This module implements the two components of the "GeoCFG-Cluster" idea:
       flip schedule shared across spatial blocks, with optional
       antithetic pairing and a high-density-path restriction.
 
+It also implements the **GeoCFG-A2** redesign of Component A
+(``ep_ctarcfg``): a phrase-contrast Bernoulli AR-CFG with locked anchors
+and a closed-form per-bit Bernoulli-KL trust region. All ep_ctarcfg
+helpers are *per-scale* (operate on tensors shaped ``[B, P_k, D]``) — the
+caller invokes them once per Pass-2 scale so the variable position
+count ``P_k`` stays correct.
+
 Functions here are intentionally pure (no DCRE state) so they can be unit-
 tested in isolation and reused by other residual editors.
 """
@@ -17,8 +24,10 @@ tested in isolation and reused by other residual editors.
 from __future__ import annotations
 
 import math
+import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -374,6 +383,515 @@ def load_density_table(density_table_path: Optional[str]) -> Optional[torch.Tens
     return _bit_density_table(density_table_path)
 
 
+# ----- GeoCFG-A2 (ep_ctarcfg) per-scale helpers -------------------------------
+#
+# All helpers below operate per-scale on tensors of shape ``[B, P_k, D]``
+# (batch / positions-at-scale-k / LFQ bit-width). The Pass-2 loop calls each
+# helper once per scale with that scale's slice; we never stack across scales
+# because ``P_k`` differs across scales (see plan §3.2). KL math is performed
+# in fp32 even when the model logits are bf16.
+
+
+# Operators recognised by the prompt-diff edit-phrase parser.
+_VALID_OPERATORS = ("REPLACE", "ATTR", "ADD", "DELETE", "STYLE")
+# Default per-operator multiplier on η_0 (overridable from config).
+DEFAULT_OPERATOR_ETA_MULT: dict[str, float] = {
+    "REPLACE": 1.0,
+    "ATTR": 0.5,
+    "ADD": 0.0,
+    "DELETE": 1.0,
+    "STYLE": 0.3,
+}
+# Anneal schedule names accepted by ``compute_positionwise_eta``.
+_VALID_EP_ANNEAL_SCHEDULES = ("linear_decay", "linear_growth", "drift_proportional")
+# Aggregation modes for the per-bit JS divergence → position-level scalar.
+_VALID_DIV_AGGREGATES = ("mean", "max")
+
+
+@dataclass(frozen=True)
+class EditPhraseSpec:
+    """Result of the prompt-diff edit-phrase parser.
+
+    Attributes:
+        p_s_phrase: Minimal source edit phrase ``P_S^Δ`` (text inside ``[]``
+            on the source side; empty when the operator is ADD).
+        p_t_phrase: Minimal target edit phrase ``P_T^Δ`` (empty for DELETE).
+        operator: One of REPLACE / ATTR / ADD / DELETE / STYLE.
+        parser_status: ``CLEAN`` when the parse succeeded, otherwise
+            ``FALLBACK_FULL_PROMPT`` (caller must use the full source
+            prompt as the negative direction in that case).
+    """
+
+    p_s_phrase: str
+    p_t_phrase: str
+    operator: str
+    parser_status: str
+
+
+def _extract_bracketed(text: str) -> List[str]:
+    """Return the list of substrings inside ``[...]`` (no nesting)."""
+    if not text:
+        return []
+    return [m.strip() for m in re.findall(r"\[([^\[\]]+)\]", text)]
+
+
+def _strip_brackets(text: str) -> str:
+    """Remove ``[`` and ``]`` characters from the prompt (text-encoder safe)."""
+    return text.replace("[", "").replace("]", "") if text else ""
+
+
+def parse_edit_phrases(
+    p_src: Optional[str],
+    p_tgt: Optional[str],
+    blended_word: Optional[str] = None,
+) -> EditPhraseSpec:
+    """Parse the PIE-Bench bracketed edit annotation.
+
+    The parser is purely a function of the prompt strings; it never reads
+    ``editing_type_id``. Inputs ``p_src`` / ``p_tgt`` are the **bracket-
+    preserving** prompt strings as they appear in the annotation file
+    (the runner must NOT strip ``[`` / ``]`` before passing them here —
+    see plan §4.6).
+
+    Returns:
+        ``EditPhraseSpec(p_s_phrase, p_t_phrase, operator, parser_status)``.
+        On any failure the result has ``parser_status == "FALLBACK_FULL_PROMPT"``
+        with empty phrase strings; callers must then use the full prompts
+        as the negative direction (matching v2 behaviour).
+    """
+    # Guard against ``None`` only — empty strings are a legitimate input
+    # (a pure DELETE example may have ``editing_prompt`` empty after
+    # bracket stripping; the bracket-extraction step below correctly
+    # routes it to the DELETE branch via "no brackets on target").
+    if p_src is None or p_tgt is None:
+        return EditPhraseSpec("", "", "REPLACE", "FALLBACK_FULL_PROMPT")
+    src_phrases = _extract_bracketed(p_src)
+    tgt_phrases = _extract_bracketed(p_tgt)
+    has_src_bracket = len(src_phrases) > 0
+    has_tgt_bracket = len(tgt_phrases) > 0
+    # No brackets on either side ⇒ we cannot localise the edit; fall back.
+    if not has_src_bracket and not has_tgt_bracket:
+        return EditPhraseSpec("", "", "REPLACE", "FALLBACK_FULL_PROMPT")
+    # ADD: source has no bracketed phrase but target does.
+    if not has_src_bracket and has_tgt_bracket:
+        joined_t = " ".join(tgt_phrases).strip()
+        return EditPhraseSpec("", joined_t, "ADD", "CLEAN")
+    # DELETE: source has bracketed phrase but target does not.
+    if has_src_bracket and not has_tgt_bracket:
+        joined_s = " ".join(src_phrases).strip()
+        return EditPhraseSpec(joined_s, "", "DELETE", "CLEAN")
+    # Both sides have brackets: classify REPLACE / ATTR / STYLE.
+    src_phrase = " ".join(src_phrases).strip()
+    tgt_phrase = " ".join(tgt_phrases).strip()
+    operator = _classify_replace_attr_style(p_src, p_tgt, src_phrase, tgt_phrase)
+    return EditPhraseSpec(src_phrase, tgt_phrase, operator, "CLEAN")
+
+
+def _classify_replace_attr_style(
+    p_src: str,
+    p_tgt: str,
+    src_phrase: str,
+    tgt_phrase: str,
+) -> str:
+    """Classify a both-sides-bracketed edit as REPLACE / ATTR / STYLE.
+
+    Heuristics (rule-based; no POS tagger required):
+        * STYLE — the first bracket is at the start of the prompt and the
+          tail (text outside all brackets) is identical between source and
+          target. Captures patterns like ``"[a photo] of cat"`` →
+          ``"[a painting] of cat"``.
+        * ATTR — both phrases are multi-word and share their last token
+          (e.g. ``"[red cat]"`` → ``"[blue cat]"``). The shared trailing
+          token is interpreted as the noun head; the difference is the
+          attribute.
+        * REPLACE — anything else (default).
+    """
+    s_words = src_phrase.split()
+    t_words = tgt_phrase.split()
+    if not s_words or not t_words:
+        return "REPLACE"
+    src_tail = _strip_brackets(p_src).strip()
+    tgt_tail = _strip_brackets(p_tgt).strip()
+    src_starts_with_bracket = p_src.lstrip().startswith("[")
+    tgt_starts_with_bracket = p_tgt.lstrip().startswith("[")
+    # STYLE: bracket at sentence start AND non-bracketed remainder is shared.
+    if src_starts_with_bracket and tgt_starts_with_bracket:
+        # Compare what remains after stripping the FIRST bracketed run on
+        # each side. When the suffix matches verbatim we are in the
+        # "[X] of A" → "[Y] of A" pattern.
+        src_suffix = re.sub(r"^\s*\[[^\[\]]+\]", "", p_src, count=1).strip()
+        tgt_suffix = re.sub(r"^\s*\[[^\[\]]+\]", "", p_tgt, count=1).strip()
+        src_suffix_clean = _strip_brackets(src_suffix)
+        tgt_suffix_clean = _strip_brackets(tgt_suffix)
+        if src_suffix_clean and src_suffix_clean == tgt_suffix_clean:
+            return "STYLE"
+    # ATTR: both phrases multi-word and share trailing token (the noun head).
+    if len(s_words) >= 2 and len(t_words) >= 2 and s_words[-1] == t_words[-1]:
+        return "ATTR"
+    # REPLACE default.
+    return "REPLACE"
+
+
+def to_logodds(logits_2c: torch.Tensor) -> torch.Tensor:
+    """Convert two-class logits ``[..., 2]`` to per-bit log-odds.
+
+    The Infinity AR head emits per-bit Bernoulli logits with raw shape
+    ``[..., 2]`` for ``(b=0, b=1)``. The per-bit log-odds is
+    ``Δℓ = ℓ(b=1) − ℓ(b=0)``; this is gauge-invariant under additive
+    constants on the raw logits and is the natural parameterisation for
+    Bernoulli-KL guidance (see plan §3.2). Output dtype matches input.
+    """
+    if logits_2c.shape[-1] != 2:
+        raise ValueError(
+            f"Expected last dim 2 for two-class logits, got {tuple(logits_2c.shape)}"
+        )
+    return logits_2c[..., 1] - logits_2c[..., 0]
+
+
+def logodds_to_two_class_logits(d: torch.Tensor) -> torch.Tensor:
+    """Repack per-bit log-odds ``[B, P_k, D]`` into AR-head logits ``[B, P_k * D, 2]``.
+
+    Uses the all-zero gauge for the ``b=0`` channel so the softmax along
+    the last dim equals ``σ(d)`` for ``b=1``. This gives a Bernoulli draw
+    matching the per-bit log-odds while preserving the existing
+    top-k / nucleus filtering inside :func:`AREdit.utils.sample_from_logits`.
+    """
+    if d.dim() != 3:
+        raise ValueError(f"Expected log-odds shape [B, P_k, D], got {tuple(d.shape)}")
+    bsz, p_k, d_dim = d.shape
+    zeros = torch.zeros_like(d)
+    stacked = torch.stack([zeros, d], dim=-1)  # [B, P_k, D, 2]
+    return stacked.reshape(bsz, p_k * d_dim, 2)
+
+
+def bernoulli_kl_logodds(
+    d_p: torch.Tensor,
+    d_q: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Per-bit ``KL(Bern(σ(d_p)) ∥ Bern(σ(d_q)))`` from log-odds in fp32.
+
+    Uses the closed form
+    ``p · (log(p) − log(q)) + (1 − p) · (log(1 − p) − log(1 − q))``
+    where ``p = σ(d_p)`` and ``q = σ(d_q)``. We compute log probabilities
+    via ``F.logsigmoid`` (numerically stable) so the result is
+    non-negative and finite even for log-odds with magnitude ≈ 30.
+    Returns a tensor with the same broadcasted shape as the inputs.
+    """
+    d_p_f = d_p.float()
+    d_q_f = d_q.float()
+    log_p1 = F.logsigmoid(d_p_f)            # log σ(d_p)
+    log_p0 = F.logsigmoid(-d_p_f)           # log (1 − σ(d_p))
+    log_q1 = F.logsigmoid(d_q_f)
+    log_q0 = F.logsigmoid(-d_q_f)
+    p1 = log_p1.exp()
+    p0 = log_p0.exp()
+    kl = p1 * (log_p1 - log_q1) + p0 * (log_p0 - log_q0)
+    # KL is non-negative analytically; clamp at zero to absorb numerical
+    # drift (∼1e-8 from log/exp round-trip in fp32).
+    return kl.clamp_min(0.0)
+
+
+def bernoulli_kl_conflict_mask(
+    d_T: torch.Tensor,
+    d_S: torch.Tensor,
+    kappa: float,
+) -> torch.Tensor:
+    """Boolean mask of position-bits where ``KL(Bern(p_T) ∥ Bern(p_S)) > κ``.
+
+    Returns a ``torch.bool`` tensor with the same broadcasted shape as the
+    inputs (typically ``[B, P_k, D]``). ``True`` marks the bits where
+    source and target Bernoullis genuinely disagree above ``κ`` nats —
+    these are the bits where AR-CFG has something to suppress at all.
+    """
+    if kappa < 0:
+        raise ValueError(f"kappa must be non-negative, got {kappa}")
+    kl = bernoulli_kl_logodds(d_T, d_S)
+    return kl > float(kappa)
+
+
+def _bernoulli_js_logodds(d_p: torch.Tensor, d_q: torch.Tensor) -> torch.Tensor:
+    """Per-bit Jensen–Shannon divergence between two Bernoullis (fp32).
+
+    JS is symmetric and bounded in ``[0, log 2]``. We compute it as the
+    average of ``KL(p ∥ m)`` and ``KL(q ∥ m)`` where ``m = (p + q) / 2``;
+    the m-side log probabilities use ``logaddexp`` for numerical stability.
+    """
+    d_p_f = d_p.float()
+    d_q_f = d_q.float()
+    log_p1 = F.logsigmoid(d_p_f)
+    log_p0 = F.logsigmoid(-d_p_f)
+    log_q1 = F.logsigmoid(d_q_f)
+    log_q0 = F.logsigmoid(-d_q_f)
+    # log m1 = log((p1 + q1) / 2) = logaddexp(log p1, log q1) − log 2
+    log_two = math.log(2.0)
+    log_m1 = torch.logaddexp(log_p1, log_q1) - log_two
+    log_m0 = torch.logaddexp(log_p0, log_q0) - log_two
+    p1 = log_p1.exp()
+    p0 = log_p0.exp()
+    q1 = log_q1.exp()
+    q0 = log_q0.exp()
+    kl_pm = p1 * (log_p1 - log_m1) + p0 * (log_p0 - log_m0)
+    kl_qm = q1 * (log_q1 - log_m1) + q0 * (log_q0 - log_m0)
+    js = 0.5 * (kl_pm + kl_qm)
+    return js.clamp_min(0.0)
+
+
+def build_spatial_gate(
+    edit_gate: torch.Tensor,
+    d_T: torch.Tensor,
+    d_S: torch.Tensor,
+    *,
+    alpha_attn: Optional[torch.Tensor] = None,
+    kappa_div: float = 0.05,
+    aggregate: str = "mean",
+) -> torch.Tensor:
+    """Per-scale spatial gate ``g_kp ∈ [0, 1]`` over ``[B, P_k]``.
+
+    Combines (i) the existing edit-region gate, (ii) a per-bit JS
+    divergence between target and source Bernoullis aggregated to
+    position level, and (iii) optional cross-attention strength to the
+    changed prompt tokens (``alpha_attn``).
+
+    Args:
+        edit_gate: ``[B, P_k]`` float tensor in ``[0, 1]`` from the
+            existing DCRE edit-region indicator (``arcfg_edit_region_native``
+            flattened over spatial dims).
+        d_T: ``[B, P_k, D]`` per-bit target log-odds.
+        d_S: ``[B, P_k, D]`` per-bit source log-odds.
+        alpha_attn: Optional ``[B, P_k]`` cross-attention weights in
+            ``[0, 1]``. ``None`` keeps the gate as ``edit_gate × 1[js > κ]``.
+        kappa_div: Threshold on the aggregated JS divergence (nats).
+        aggregate: ``"mean"`` (default) or ``"max"`` over the bit dim.
+
+    Returns:
+        ``[B, P_k]`` float gate in ``[0, 1]``.
+    """
+    if aggregate not in _VALID_DIV_AGGREGATES:
+        raise ValueError(
+            f"aggregate must be one of {_VALID_DIV_AGGREGATES}, got {aggregate!r}"
+        )
+    if kappa_div < 0:
+        raise ValueError(f"kappa_div must be non-negative, got {kappa_div}")
+    js = _bernoulli_js_logodds(d_T, d_S)  # [B, P_k, D]
+    js_kp = js.mean(dim=-1) if aggregate == "mean" else js.amax(dim=-1)
+    div_mask = (js_kp > float(kappa_div)).to(edit_gate.dtype)
+    gate = edit_gate * div_mask
+    if alpha_attn is not None:
+        gate = gate * alpha_attn.to(gate.dtype).clamp(0.0, 1.0)
+    return gate.clamp(0.0, 1.0)
+
+
+def compute_positionwise_eta(
+    eta0: float,
+    scale_idx: int,
+    num_scales: int,
+    *,
+    drift_k: Optional[float] = None,
+    anneal_schedule: str = "linear_decay",
+    spatial_gate: torch.Tensor,
+    conflict_mask: torch.Tensor,
+    operator_mult: float = 1.0,
+) -> torch.Tensor:
+    """Per-(p, b) η at the current scale.
+
+    Returns a tensor with the same broadcasted shape as
+    ``conflict_mask`` (typically ``[B, P_k, D]``). The per-position
+    spatial gate broadcasts across the bit dimension; the per-bit
+    conflict mask blocks bits where source and target already agree.
+
+    Args:
+        eta0: Base coefficient ``η_0`` from config.
+        scale_idx: Current scale index ``k``.
+        num_scales: Total number of Pass-2 scales ``K``.
+        drift_k: Drift signal (only consulted when
+            ``anneal_schedule == "drift_proportional"``).
+        anneal_schedule: One of ``linear_decay`` / ``linear_growth`` /
+            ``drift_proportional``.
+        spatial_gate: ``[B, P_k]`` float gate from :func:`build_spatial_gate`.
+        conflict_mask: ``[B, P_k, D]`` boolean mask from
+            :func:`bernoulli_kl_conflict_mask`.
+        operator_mult: Multiplier from the operator policy table (e.g.
+            ``ADD → 0.0``, ``STYLE → 0.3``).
+
+    Returns:
+        ``[B, P_k, D]`` float tensor of η values.
+    """
+    if eta0 < 0:
+        raise ValueError(f"eta0 must be non-negative, got {eta0}")
+    if anneal_schedule not in _VALID_EP_ANNEAL_SCHEDULES:
+        raise ValueError(
+            f"anneal_schedule must be one of {_VALID_EP_ANNEAL_SCHEDULES}, "
+            f"got {anneal_schedule!r}"
+        )
+    if num_scales <= 1:
+        progress = 0.0
+    else:
+        progress = max(0.0, min(1.0, scale_idx / (num_scales - 1)))
+    if anneal_schedule == "linear_decay":
+        anneal_factor = 1.0 - progress
+    elif anneal_schedule == "linear_growth":
+        anneal_factor = progress
+    else:  # drift_proportional
+        # ``drift_k`` is expected to be a scalar already normalised to ``[0, 1]``;
+        # we clamp defensively because callers may supply unnormalised drifts
+        # in early development.
+        drift_value = float(drift_k) if drift_k is not None else 0.0
+        anneal_factor = max(0.0, min(1.0, drift_value))
+    base = float(eta0) * float(anneal_factor) * float(operator_mult)
+    if base == 0.0:
+        return torch.zeros_like(conflict_mask, dtype=spatial_gate.dtype)
+    spatial_b = spatial_gate.unsqueeze(-1).to(spatial_gate.dtype)  # [B, P_k, 1]
+    conflict_b = conflict_mask.to(spatial_gate.dtype)              # [B, P_k, D]
+    return base * spatial_b * conflict_b
+
+
+def project_logodds_bernkl_tr(
+    d_raw: torch.Tensor,
+    d_ref: torch.Tensor,
+    kl_delta: float,
+    *,
+    l_inf_clamp: float = 5.0,
+    n_newton_steps: int = 4,
+) -> Tuple[torch.Tensor, dict]:
+    """Closed-form per-bit Bernoulli-KL trust-region projection.
+
+    For each bit, find the largest ``α ∈ [0, 1]`` such that
+    ``KL(Bern(σ(α · d_raw + (1 − α) · d_ref)) ∥ Bern(σ(d_ref))) ≤ δ``.
+    Bernoulli-KL is convex and monotone in ``α`` along the line segment
+    connecting ``d_ref`` (α=0, KL=0) and ``d_raw`` (α=1), so a small
+    fixed-iteration bisection converges to the boundary. Bits whose
+    ``α=1`` already satisfies the bound are returned unchanged.
+
+    A secondary L∞ clip ``|d_g − d_ref|_∞ ≤ l_inf_clamp`` catches
+    numerical pathology only and operates *after* the α projection.
+
+    Returns:
+        ``(d_g, diag)`` where ``d_g`` matches ``d_raw`` shape and
+        ``diag`` is a small dict of summary statistics (mean α, fraction
+        of bits clipped by KL or L∞).
+    """
+    if kl_delta <= 0:
+        raise ValueError(f"kl_delta must be positive, got {kl_delta}")
+    if n_newton_steps < 1:
+        raise ValueError(f"n_newton_steps must be >= 1, got {n_newton_steps}")
+    d_raw_f = d_raw.float()
+    d_ref_f = d_ref.float()
+    delta = float(kl_delta)
+    # KL(α=1 → d_raw) — the candidate guided distribution.
+    kl_full = bernoulli_kl_logodds(d_raw_f, d_ref_f)
+    feasible = kl_full <= delta
+    # Bisection on α ∈ [0, 1]: ``alpha_lo`` is always known-feasible
+    # (KL ≤ δ), ``alpha_hi`` is always known-infeasible (KL > δ). At the
+    # end we return ``alpha_lo`` so the projected distribution is
+    # guaranteed inside the trust region (modulo a 2⁻ⁿ_steps gap to the
+    # exact boundary, which is acceptable for 4–8 steps).
+    alpha_lo = torch.zeros_like(d_raw_f)
+    alpha_hi = torch.ones_like(d_raw_f)
+    for _ in range(int(n_newton_steps)):
+        mid = 0.5 * (alpha_lo + alpha_hi)
+        d_mid = mid * d_raw_f + (1.0 - mid) * d_ref_f
+        kl_mid = bernoulli_kl_logodds(d_mid, d_ref_f)
+        within = kl_mid <= delta
+        alpha_lo = torch.where(within, mid, alpha_lo)
+        alpha_hi = torch.where(within, alpha_hi, mid)
+    # Bits already feasible at α=1 keep full guidance; others use the
+    # conservative lower bound so KL(d_g ∥ d_ref) ≤ δ holds bit-wise.
+    alpha = torch.where(feasible, torch.ones_like(alpha_lo), alpha_lo)
+    d_g = alpha * d_raw_f + (1.0 - alpha) * d_ref_f
+    # Secondary L∞ safety net (post-α projection).
+    if l_inf_clamp > 0:
+        delta_d = (d_g - d_ref_f).clamp(min=-float(l_inf_clamp), max=float(l_inf_clamp))
+        d_g = d_ref_f + delta_d
+    diag = {
+        "mean_alpha": float(alpha.mean().item()),
+        "frac_kl_clipped": float((~feasible).float().mean().item()),
+        "frac_at_unit_alpha": float(((alpha - 1.0).abs() < 1e-3).float().mean().item()),
+    }
+    return d_g.to(d_raw.dtype), diag
+
+
+def apply_ep_ctarcfg(
+    *,
+    d_T: torch.Tensor,
+    d_null: torch.Tensor,
+    d_S_edit: torch.Tensor,
+    d_T_phrase: torch.Tensor,
+    d_S_phrase: torch.Tensor,
+    cfg_scale: float,
+    eta_kpb: torch.Tensor,
+    tau: float,
+    use_phrase_contrast: bool,
+    margin: float = 0.0,
+    kl_delta: float = 0.3,
+    l_inf_clamp: float = 5.0,
+    n_newton_steps: int = 4,
+) -> Tuple[torch.Tensor, dict]:
+    """Phrase-Contrast Bernoulli AR-CFG with locked anchors and Bernoulli-KL TR.
+
+    Implements the GeoCFG-A2 forward (plan §3.7 — guidance applied AFTER
+    the temperature divide):
+
+        Δℓ_T_cfg   = (Δℓ_T + (s − 1) · (Δℓ_T − Δℓ_∅)) / τ
+        Δℓ_neg_raw = Δℓ_S_phrase − Δℓ_T_phrase   if use_phrase_contrast
+                     Δℓ_S_edit   − Δℓ_T          otherwise (full-prompt fallback)
+        Δℓ_neg     = Δℓ_neg_raw  ·  1[|Δℓ_neg_raw| > margin]   (signed magnitude gate)
+        Δℓ_raw     = Δℓ_T_cfg − η_kpb · (Δℓ_neg / τ)
+        Δℓ_g       = closed-form per-bit Bernoulli-KL trust region applied
+                     to ``Δℓ_raw`` toward ``Δℓ_T_cfg``.
+
+    All inputs and outputs are per-bit log-odds tensors of shape
+    ``[B, P_k, D]``. The KL math runs in fp32 even when callers pass bf16
+    log-odds; the result is cast back to ``d_T.dtype`` before returning.
+    """
+    if cfg_scale <= 0:
+        raise ValueError(f"cfg_scale must be positive, got {cfg_scale}")
+    if tau <= 0:
+        raise ValueError(f"tau must be positive, got {tau}")
+    if margin < 0:
+        raise ValueError(f"margin must be non-negative, got {margin}")
+    target_dtype = d_T.dtype
+    d_T_f = d_T.float()
+    d_null_f = d_null.float()
+    d_S_edit_f = d_S_edit.float()
+    # Post-τ unguided target log-odds.
+    d_T_cfg = (d_T_f + (float(cfg_scale) - 1.0) * (d_T_f - d_null_f)) / float(tau)
+    if use_phrase_contrast:
+        d_neg_raw = d_S_phrase.float() - d_T_phrase.float()
+    else:
+        d_neg_raw = d_S_edit_f - d_T_f
+    if margin > 0:
+        mag_mask = d_neg_raw.abs() > float(margin)
+        d_neg = torch.where(mag_mask, d_neg_raw, torch.zeros_like(d_neg_raw))
+    else:
+        d_neg = d_neg_raw
+    # Apply post-τ guidance with the per-(p, b) η.
+    eta_f = eta_kpb.float()
+    d_raw = d_T_cfg - eta_f * (d_neg / float(tau))
+    d_g, tr_diag = project_logodds_bernkl_tr(
+        d_raw=d_raw,
+        d_ref=d_T_cfg,
+        kl_delta=kl_delta,
+        l_inf_clamp=l_inf_clamp,
+        n_newton_steps=n_newton_steps,
+    )
+    # Diagnostics: mechanism-active signals (plan §5.4).
+    p_g = torch.sigmoid(d_g.float())
+    p_T_cfg = torch.sigmoid(d_T_cfg.float())
+    argmax_flip = ((d_g > 0) != (d_T_cfg > 0)).float().mean().item()
+    mean_kl = bernoulli_kl_logodds(d_g.float(), d_T_cfg).mean().item()
+    mean_prob_shift = (p_g - p_T_cfg).abs().mean().item()
+    diag = {
+        **tr_diag,
+        "argmax_flip_rate": float(argmax_flip),
+        "mean_per_bit_kl": float(mean_kl),
+        "mean_prob_shift": float(mean_prob_shift),
+        "mean_eta_kpb": float(eta_f.mean().item()),
+        "use_phrase_contrast": bool(use_phrase_contrast),
+    }
+    return d_g.to(target_dtype), diag
+
+
 __all__ = [
     "compute_arcfg_eta",
     "apply_arcfg_logits",
@@ -382,4 +900,16 @@ __all__ = [
     "restrict_taus_high_density",
     "mbt_combine_bits",
     "load_density_table",
+    # GeoCFG-A2 (ep_ctarcfg) helpers.
+    "EditPhraseSpec",
+    "DEFAULT_OPERATOR_ETA_MULT",
+    "parse_edit_phrases",
+    "to_logodds",
+    "logodds_to_two_class_logits",
+    "bernoulli_kl_logodds",
+    "bernoulli_kl_conflict_mask",
+    "build_spatial_gate",
+    "compute_positionwise_eta",
+    "project_logodds_bernkl_tr",
+    "apply_ep_ctarcfg",
 ]

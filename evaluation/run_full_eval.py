@@ -352,6 +352,7 @@ def _build_hydra_cfg(
     device: str = "cuda:0",
     edit_overrides: Optional[Dict[str, Any]] = None,
     runtime_seed: Optional[int] = None,
+    edit_config: str = "default",
 ) -> Any:
     """Build an OmegaConf config that mirrors the Hydra YAML defaults.
 
@@ -362,6 +363,9 @@ def _build_hydra_cfg(
             Values are raw strings; they are cast to match the existing
             config field type (or auto-cast for new keys).
         runtime_seed: Optional override for ``cfg.runtime.seed`` (inference seed).
+        edit_config: Name (without ``.yaml``) of the preset under
+            ``evaluation/conf/edit/`` to load — e.g. ``"ep_ctarcfg"`` to
+            select the GeoCFG-A2 preset. Defaults to ``"default"``.
     """
     from omegaconf import OmegaConf
 
@@ -369,7 +373,13 @@ def _build_hydra_cfg(
     conf_dir = _SCRIPT_DIR / "conf"
     base = OmegaConf.load(conf_dir / "config.yaml")
     model_cfg = OmegaConf.load(conf_dir / "model" / "default.yaml")
-    edit_cfg = OmegaConf.load(conf_dir / "edit" / "default.yaml")
+    edit_yaml = conf_dir / "edit" / f"{edit_config}.yaml"
+    if not edit_yaml.is_file():
+        raise FileNotFoundError(
+            f"Edit-config preset {edit_config!r} not found: {edit_yaml} "
+            f"does not exist. Place a YAML file there or use the default."
+        )
+    edit_cfg = OmegaConf.load(edit_yaml)
     logging_cfg = OmegaConf.load(conf_dir / "logging" / "default.yaml")
 
     cfg = OmegaConf.merge(base, {"model": model_cfg, "edit": edit_cfg, "logging": logging_cfg})
@@ -401,6 +411,7 @@ def worker_inference(
     runtime_seed: Optional[int] = None,
     progress_counter=None,
     ready_counter=None,
+    edit_config: str = "default",
 ) -> Tuple[int, int, int, float]:
     """Run editing on a single GPU for a chunk of items."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
@@ -412,6 +423,7 @@ def worker_inference(
         device="cuda:0",
         edit_overrides=edit_overrides,
         runtime_seed=runtime_seed,
+        edit_config=edit_config,
     )
 
     logger.info(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
@@ -443,8 +455,18 @@ def worker_inference(
     )
     for key, item in items:
         image_path = item["image_path"]
-        original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
-        editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
+        # Keep both bracket-preserving raw strings (used by the GeoCFG-A2
+        # edit-phrase parser via arcfg_mode=ep_ctarcfg) and the
+        # bracket-stripped strings (used for text-encoder conditioning,
+        # where ``[`` / ``]`` are out-of-vocab garbage). Stripping the
+        # raw strings before the editor sees them was the v1 bug that
+        # silently disabled the parser (plan §4.6).
+        original_prompt_raw = item["original_prompt"]
+        editing_prompt_raw = item["editing_prompt"]
+        original_prompt = original_prompt_raw.replace("[", "").replace("]", "")
+        editing_prompt = editing_prompt_raw.replace("[", "").replace("]", "")
+        blended_word = item.get("blended_word")
+        editing_type_id = item.get("editing_type_id")
 
         output_image_path = output_path / image_path
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
@@ -501,6 +523,12 @@ def worker_inference(
                 scale_schedule=scale_schedule,
                 gt_mask=gt_mask,
                 return_intermediates=True,
+                # Bracket-preserving raw prompts + parser metadata for
+                # GeoCFG-A2. Other methods ignore these (back-compat).
+                original_prompt_raw=original_prompt_raw,
+                editing_prompt_raw=editing_prompt_raw,
+                blended_word=blended_word,
+                editing_type_id=editing_type_id,
             )
             if isinstance(result, tuple):
                 edited_image, intermediates = result
@@ -665,6 +693,7 @@ def run_inference(
     num_workers: Optional[int] = None,
     worker_timeout_s: Optional[float] = None,
     runtime_seed: Optional[int] = None,
+    edit_config: str = "default",
 ) -> None:
     """Dispatch inference across GPUs.
 
@@ -693,6 +722,13 @@ def run_inference(
         end = (i + 1) * N // actual_workers
         chunk = items_list[start:end]
         if chunk:
+            # Positional tuple matches ``worker_inference`` signature:
+            # (gpu_id, items, method, data_path_str, output_path_str,
+            #  worker_idx, total_workers, edit_overrides, runtime_seed,
+            #  progress_counter, ready_counter, edit_config).
+            # ``progress_counter`` and ``ready_counter`` are appended by
+            # the multi-worker pool path; the single-worker path passes
+            # ``edit_config`` as a keyword to skip them.
             worker_args.append(
                 (
                     gpu_id,
@@ -708,8 +744,8 @@ def run_inference(
             )
 
     if len(worker_args) == 1:
-        # Single worker: run directly (easier debugging)
-        worker_inference(*worker_args[0])
+        # Single worker: run directly (easier debugging).
+        worker_inference(*worker_args[0], edit_config=edit_config)
     else:
         # Log GPU distribution from actual launched workers
         from collections import Counter
@@ -728,7 +764,11 @@ def run_inference(
 
             with ctx.Pool(processes=len(worker_args)) as pool:
                 async_results = [
-                    pool.apply_async(worker_inference, (*wa, counter, ready_counter))
+                    pool.apply_async(
+                        worker_inference,
+                        (*wa, counter, ready_counter),
+                        {"edit_config": edit_config},
+                    )
                     for wa, counter in zip(worker_args, counters)
                 ]
                 try:
@@ -1265,6 +1305,17 @@ def parse_args() -> argparse.Namespace:
             "Default: keep all categories."
         ),
     )
+    parser.add_argument(
+        "--edit-config",
+        type=str,
+        default="default",
+        help=(
+            "Name (without .yaml) of the edit-config preset under "
+            "evaluation/conf/edit/ to load. Use 'ep_ctarcfg' to select "
+            "the GeoCFG-A2 phrase-contrast Bernoulli AR-CFG preset; "
+            "default 'default' loads default.yaml (the existing behaviour)."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1304,6 +1355,7 @@ def run_single_method(
             num_workers=num_workers,
             worker_timeout_s=args.worker_timeout_s,
             runtime_seed=getattr(args, "runtime_seed", None),
+            edit_config=getattr(args, "edit_config", "default"),
         )
     else:
         logger.info("\n[Inference] Skipped (--skip-inference)")

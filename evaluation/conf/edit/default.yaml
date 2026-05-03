@@ -58,11 +58,36 @@ elastic_gate_tgt_blend: 0.0  # Blend aggregate gate with target-attn aggregate (
 
 # GeoCFG-Cluster Component A: source-negative AR-CFG (DCRE-only)
 arcfg_eta: 0.0  # Negative-source coefficient η_0 (set > 0 to enable AR-CFG)
-arcfg_eta_anneal_schedule: linear_decay  # none | linear_decay | cosine_decay
+arcfg_eta_anneal_schedule: linear_decay  # none | linear_decay | cosine_decay (v1) OR linear_decay | linear_growth | drift_proportional (ep_ctarcfg)
 arcfg_eta_clamp: 5.0  # L∞ clamp on the deviation of guided logits from target logits
 arcfg_neutral_prefix_source_forward: true  # Use Pass-1 cached source logits (clean source-prefix forward)
 arcfg_non_shared_tokens_only: true  # Restrict negative source term to gate-active positions
 arcfg_position_threshold: 0.0  # Gate threshold above which a position counts as "edit region"
+
+# GeoCFG-A2 (ep_ctarcfg) Component A: phrase-contrast Bernoulli AR-CFG with locked anchors.
+# Defaults are no-op (arcfg_mode: off) so existing baselines are unchanged.
+arcfg_mode: off  # off | source_negative_v1 | ct_arcfg | ep_ctarcfg
+arcfg_source_context_mode: same_prefix  # same_prefix | pass1_legacy_broken
+arcfg_negative_direction: phrase_with_fallback  # phrase_with_fallback | full_prompt_only
+arcfg_conflict_signal: bernoulli_kl  # bernoulli_kl | full_prompt_relu | edit_phrase_relu
+arcfg_spatial_gate: divergence_only  # divergence_only | divergence_x_crossattn
+arcfg_operator_policy: prompt_diff_rules  # prompt_diff_rules | single_replace
+arcfg_eta0: 1.0  # Base coefficient η_0 for ep_ctarcfg (separate from v1 arcfg_eta)
+arcfg_conflict_kappa: 0.05  # nats / bit — Bernoulli-KL conflict mask threshold
+arcfg_div_kappa: 0.05  # nats — JS divergence threshold for spatial gate
+arcfg_div_aggregate: mean  # mean | max — aggregation over bits for divergence gate
+arcfg_margin: 0.0  # Magnitude gate on Δℓ_neg (zero ⇒ no gate)
+arcfg_kl_delta: 0.3  # nats / bit, post-τ — Bernoulli-KL trust-region budget
+arcfg_l_inf_clamp: 5.0  # Secondary L∞ safety net on Δℓ_g − Δℓ_T_cfg
+arcfg_marginal_entropy_match: false  # Ablation knob (default off — see plan §3.9)
+arcfg_use_attn: false  # Cross-attention spatial gate (gated by pre-flight entropy)
+arcfg_attn_entropy_max_ratio: 0.85  # Max attention entropy / log(N_k) for cross-attn gate
+arcfg_attn_min_tokens: 64  # Minimum image-token count for cross-attn gate
+arcfg_log_diagnostics: true  # Persist per-scale ep_ctarcfg diagnostics into intermediates
+arcfg_log_drift_k: true  # Log per-scale drift_k = ‖edit_summed_<k − src_summed_<k‖_1
+arcfg_log_attn_entropy: true  # Log attention entropy ratio per scale
+arcfg_log_pass1_kl_drift: true  # Log KL(p_S^edit ∥ p_S^pass1_cache) per scale
+arcfg_strict_parser_fallback_threshold: 0.05  # Abort run if cat-0 parser fallback rate exceeds this
 
 # GeoCFG-Cluster Component B: MBT-Cluster cube-graph boundary transport (DCRE-only)
 mbt_cluster_enabled: false  # Toggle the per-bit cube-vertex flip schedule

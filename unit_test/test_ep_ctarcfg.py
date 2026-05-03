@@ -1,0 +1,376 @@
+"""Unit tests for the GeoCFG-A2 (ep_ctarcfg) helpers in
+``ResidualEdit/geocfg_cluster.py``.
+
+Covers plan §5.1 checks 3-8: closed-form Bernoulli-KL identities, the
+trust-region projector, the signed phrase-contrast direction (with its
+magnitude gate and bit-label permutation symmetry), the ADD-operator
+zero-η path, and the prompt-diff edit-phrase parser.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+# Make the project root importable when invoked from a worktree.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ResidualEdit.geocfg_cluster import (  # noqa: E402  (after sys.path tweak)
+    DEFAULT_OPERATOR_ETA_MULT,
+    EditPhraseSpec,
+    apply_ep_ctarcfg,
+    bernoulli_kl_conflict_mask,
+    bernoulli_kl_logodds,
+    build_spatial_gate,
+    compute_positionwise_eta,
+    logodds_to_two_class_logits,
+    parse_edit_phrases,
+    project_logodds_bernkl_tr,
+    to_logodds,
+)
+
+
+# --- §5.1.3: bernoulli_kl_logodds ---------------------------------------------
+
+
+def _scipy_like_bernoulli_kl(p: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    """Reference Bernoulli KL on probabilities (used as ground truth)."""
+    eps = 1e-12
+    return p * (torch.log(p + eps) - torch.log(q + eps)) + (1 - p) * (
+        torch.log(1 - p + eps) - torch.log(1 - q + eps)
+    )
+
+
+def test_bernoulli_kl_non_negative_and_zero_at_equal() -> None:
+    """KL >= 0 for any (d_p, d_q), and KL = 0 when d_p == d_q."""
+    torch.manual_seed(0)
+    d_p = torch.randn(64) * 4
+    d_q = torch.randn(64) * 4
+    kl = bernoulli_kl_logodds(d_p, d_q)
+    assert torch.all(kl >= 0.0)
+    kl_self = bernoulli_kl_logodds(d_p, d_p.clone())
+    assert torch.allclose(kl_self, torch.zeros_like(kl_self), atol=1e-6)
+
+
+def test_bernoulli_kl_matches_reference() -> None:
+    """Closed-form log-odds KL matches the reference probability formula."""
+    torch.manual_seed(0)
+    d_p = torch.randn(128) * 3
+    d_q = torch.randn(128) * 3
+    kl_ours = bernoulli_kl_logodds(d_p, d_q)
+    p = torch.sigmoid(d_p.float())
+    q = torch.sigmoid(d_q.float())
+    kl_ref = _scipy_like_bernoulli_kl(p, q)
+    assert torch.allclose(kl_ours, kl_ref, atol=1e-5, rtol=1e-4)
+
+
+def test_bernoulli_kl_label_permutation_symmetry() -> None:
+    """Flipping bit-label polarity (negating both log-odds) preserves KL."""
+    torch.manual_seed(1)
+    d_p = torch.randn(64) * 2
+    d_q = torch.randn(64) * 2
+    kl_orig = bernoulli_kl_logodds(d_p, d_q)
+    kl_flipped = bernoulli_kl_logodds(-d_p, -d_q)
+    assert torch.allclose(kl_orig, kl_flipped, atol=1e-6)
+
+
+def test_bernoulli_kl_handles_bf16_inputs_in_fp32() -> None:
+    """bf16 inputs must not produce NaNs or negative values (fp32 internal)."""
+    torch.manual_seed(2)
+    d_p = (torch.randn(256) * 6).to(torch.bfloat16)
+    d_q = (torch.randn(256) * 6).to(torch.bfloat16)
+    kl = bernoulli_kl_logodds(d_p, d_q)
+    assert torch.isfinite(kl).all()
+    assert torch.all(kl >= 0.0)
+
+
+# --- §5.1.4: project_logodds_bernkl_tr ----------------------------------------
+
+
+def test_trust_region_satisfies_kl_bound() -> None:
+    """Output satisfies KL(g ∥ ref) ≤ δ + 1e-4 for arbitrary inputs."""
+    torch.manual_seed(0)
+    d_raw = torch.randn(2, 16, 8) * 5
+    d_ref = torch.randn(2, 16, 8) * 5
+    delta = 0.3
+    d_g, diag = project_logodds_bernkl_tr(d_raw, d_ref, kl_delta=delta, l_inf_clamp=1e9)
+    kl = bernoulli_kl_logodds(d_g.float(), d_ref.float())
+    assert (kl <= delta + 1e-3).all(), f"max KL {kl.max().item()} > {delta}"
+    assert 0.0 <= diag["mean_alpha"] <= 1.0
+
+
+def test_trust_region_identity_when_already_inside() -> None:
+    """When KL(d_raw ∥ d_ref) ≤ δ, output equals d_raw exactly."""
+    torch.manual_seed(0)
+    d_ref = torch.randn(4, 8) * 2
+    # Tiny perturbation guarantees KL << δ.
+    d_raw = d_ref + 0.01
+    d_g, diag = project_logodds_bernkl_tr(d_raw, d_ref, kl_delta=1.0, l_inf_clamp=1e9)
+    assert torch.allclose(d_g.float(), d_raw.float(), atol=1e-5)
+    # All bits should be at α=1.
+    assert diag["frac_at_unit_alpha"] >= 0.99
+
+
+# --- §5.1.6: signed Δℓ_neg, magnitude gate, label permutation -----------------
+
+
+def _make_logodds(*shape: int, scale: float = 2.0, seed: int = 0) -> torch.Tensor:
+    """Helper: deterministic random log-odds in fp32."""
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, generator=g) * scale
+
+
+def test_apply_ep_ctarcfg_signed_neg_direction() -> None:
+    """When source phrase pushes a bit's log-odds below target's, Δℓ_neg < 0."""
+    # Construct a single bit where source phrase log-odds is well below target.
+    d_T = torch.tensor([[[1.0]]])
+    d_null = torch.tensor([[[0.0]]])
+    d_S_edit = torch.tensor([[[0.5]]])
+    d_T_phrase = torch.tensor([[[2.0]]])
+    d_S_phrase = torch.tensor([[[-2.0]]])  # source pushes toward 0 → Δℓ_neg < 0
+    eta = torch.ones_like(d_T)
+    d_g, _ = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=10.0,  # huge so trust region does not bite
+        l_inf_clamp=1e9,
+    )
+    # Δℓ_neg = (-2) - 2 = -4 ⇒ Δℓ_raw = Δℓ_T_cfg - 1.0 · (-4 / 1) = Δℓ_T_cfg + 4
+    # so d_g must be >> d_T_cfg (toward 1).
+    d_T_cfg = (d_T + 2.0 * (d_T - d_null)).item() / 1.0
+    assert d_g.item() > d_T_cfg + 3.0
+
+
+def test_apply_ep_ctarcfg_label_permutation_invariance() -> None:
+    """Flipping bit-label polarity flips the sign of Δℓ_neg consistently."""
+    d_T = _make_logodds(1, 4, 3, seed=1)
+    d_null = _make_logodds(1, 4, 3, seed=2)
+    d_S_edit = _make_logodds(1, 4, 3, seed=3)
+    d_T_phrase = _make_logodds(1, 4, 3, seed=4)
+    d_S_phrase = _make_logodds(1, 4, 3, seed=5)
+    eta = torch.full_like(d_T, 0.5)
+    d_g_orig, _ = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=100.0,  # disable TR so we test the math, not the projection
+        l_inf_clamp=1e9,
+    )
+    d_g_flip, _ = apply_ep_ctarcfg(
+        d_T=-d_T,
+        d_null=-d_null,
+        d_S_edit=-d_S_edit,
+        d_T_phrase=-d_T_phrase,
+        d_S_phrase=-d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=100.0,
+        l_inf_clamp=1e9,
+    )
+    assert torch.allclose(d_g_flip, -d_g_orig, atol=1e-5)
+
+
+def test_apply_ep_ctarcfg_margin_gate_zeros_small_diffs() -> None:
+    """|Δℓ_neg_raw| ≤ margin sets Δℓ_neg = 0 exactly (no guidance)."""
+    d_T = torch.zeros(1, 2, 1)
+    d_null = torch.zeros(1, 2, 1)
+    d_S_edit = torch.zeros(1, 2, 1)
+    # Phrase diff is exactly 0.05 in one bit, 1.0 in the other.
+    d_T_phrase = torch.tensor([[[0.0], [0.0]]])
+    d_S_phrase = torch.tensor([[[0.05], [1.0]]])
+    eta = torch.ones_like(d_T)
+    d_g, _ = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=1.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        margin=0.1,
+        kl_delta=100.0,
+        l_inf_clamp=1e9,
+    )
+    # Bit 0: |Δℓ_neg_raw|=0.05 ≤ 0.1 ⇒ no guidance ⇒ d_g[0] = d_T_cfg = 0.
+    # Bit 1: |Δℓ_neg_raw|=1.0 > 0.1 ⇒ guidance applied ⇒ d_g[1] != 0.
+    assert torch.isclose(d_g[0, 0, 0].float(), torch.tensor(0.0), atol=1e-6)
+    assert d_g[0, 1, 0].item() != 0.0
+
+
+# --- §5.1.7: ADD operator path → eta_kpb identically zero ---------------------
+
+
+def test_add_operator_zero_eta() -> None:
+    """ADD operator multiplier is 0 ⇒ eta_kpb is identically zero."""
+    spatial_gate = torch.ones(1, 4)
+    conflict = torch.ones(1, 4, 6, dtype=torch.bool)
+    eta = compute_positionwise_eta(
+        eta0=1.0,
+        scale_idx=2,
+        num_scales=8,
+        anneal_schedule="linear_decay",
+        spatial_gate=spatial_gate,
+        conflict_mask=conflict,
+        operator_mult=DEFAULT_OPERATOR_ETA_MULT["ADD"],
+    )
+    assert torch.all(eta == 0.0)
+
+
+def test_apply_ep_ctarcfg_zero_eta_returns_target_cfg() -> None:
+    """With η=0, the guided log-odds equal the post-τ target CFG exactly."""
+    torch.manual_seed(0)
+    d_T = torch.randn(1, 4, 6) * 2
+    d_null = torch.randn(1, 4, 6) * 2
+    d_S_edit = torch.randn(1, 4, 6) * 2
+    d_T_phrase = torch.randn(1, 4, 6) * 2
+    d_S_phrase = torch.randn(1, 4, 6) * 2
+    eta_zero = torch.zeros_like(d_T)
+    d_g, diag = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta_zero,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=0.3,
+        l_inf_clamp=5.0,
+    )
+    d_T_cfg = (d_T + 2.0 * (d_T - d_null)) / 1.0
+    assert torch.allclose(d_g, d_T_cfg, atol=1e-5)
+    assert diag["argmax_flip_rate"] == 0.0
+
+
+# --- §5.1.8: edit-phrase parser unit tests -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "src, tgt, expected_op, expected_status, blended",
+    [
+        # REPLACE: simple noun swap.
+        ("a [cat] sitting on a chair", "a [dog] sitting on a chair", "REPLACE", "CLEAN", "cat"),
+        # ATTR: shared trailing noun.
+        ("a [red car]", "a [blue car]", "ATTR", "CLEAN", None),
+        # ADD: source has no bracket, target adds one.
+        ("a photo of a beach", "a photo of a [boat] on a beach", "ADD", "CLEAN", "boat"),
+        # DELETE: source has bracket, target drops it.
+        ("a [boat] on a beach", "a beach", "DELETE", "CLEAN", "boat"),
+        # STYLE: bracket at sentence start, identical suffix.
+        ("[a watercolor painting] of a cat", "[an oil painting] of a cat", "STYLE", "CLEAN", None),
+        # FALLBACK: no brackets on either side.
+        ("a cat", "a dog", "REPLACE", "FALLBACK_FULL_PROMPT", None),
+    ],
+)
+def test_parse_edit_phrases(src: str, tgt: str, expected_op: str, expected_status: str, blended) -> None:
+    spec = parse_edit_phrases(src, tgt, blended_word=blended)
+    assert isinstance(spec, EditPhraseSpec)
+    assert spec.operator == expected_op
+    assert spec.parser_status == expected_status
+    if expected_op == "ADD":
+        assert spec.p_s_phrase == ""
+        assert spec.p_t_phrase
+    elif expected_op == "DELETE":
+        assert spec.p_s_phrase
+        assert spec.p_t_phrase == ""
+    elif expected_status == "CLEAN":
+        assert spec.p_s_phrase
+        assert spec.p_t_phrase
+
+
+def test_parse_edit_phrases_handles_none_inputs() -> None:
+    """None inputs fall back without raising; empty strings reach bracket logic."""
+    spec = parse_edit_phrases(None, "a [dog]")
+    assert spec.parser_status == "FALLBACK_FULL_PROMPT"
+    # Empty strings on both sides have no brackets ⇒ FALLBACK.
+    spec = parse_edit_phrases("", "")
+    assert spec.parser_status == "FALLBACK_FULL_PROMPT"
+
+
+def test_parse_edit_phrases_delete_with_empty_target() -> None:
+    """Pure DELETE: source has bracket, target is empty string ⇒ DELETE / CLEAN.
+
+    Regression test for the prior bug where ``not p_tgt`` short-circuited
+    legitimate empty target prompts into FALLBACK before the bracket
+    logic could route them to DELETE.
+    """
+    spec = parse_edit_phrases("[a boat] on a beach", "")
+    # Empty target has no brackets, source does ⇒ DELETE (per §3.4 rules).
+    assert spec.operator == "DELETE"
+    assert spec.parser_status == "CLEAN"
+    assert spec.p_s_phrase == "a boat"
+    assert spec.p_t_phrase == ""
+
+
+# --- log-odds gauge helper ----------------------------------------------------
+
+
+def test_to_logodds_and_repack_round_trip() -> None:
+    """to_logodds → logodds_to_two_class_logits round-trips Bernoulli sampling."""
+    torch.manual_seed(0)
+    bsz, p_k, d_dim = 1, 3, 5
+    raw = torch.randn(bsz, p_k, d_dim, 2)
+    d = to_logodds(raw)
+    assert d.shape == (bsz, p_k, d_dim)
+    repacked = logodds_to_two_class_logits(d)
+    assert repacked.shape == (bsz, p_k * d_dim, 2)
+    # Softmax over the last dim of repacked must equal σ(d) for class 1.
+    probs = torch.softmax(repacked, dim=-1)
+    sig_d = torch.sigmoid(d).reshape(bsz, p_k * d_dim)
+    assert torch.allclose(probs[..., 1], sig_d, atol=1e-6)
+
+
+# --- conflict mask & spatial gate ---------------------------------------------
+
+
+def test_conflict_mask_fires_on_disagreement() -> None:
+    """Conflict mask is True iff per-bit Bernoulli-KL exceeds κ."""
+    d_T = torch.tensor([[[5.0, 0.0]]])  # bit 0: high confidence 1, bit 1: 50/50
+    d_S = torch.tensor([[[-5.0, 0.0]]])  # bit 0: high confidence 0, bit 1: 50/50
+    mask = bernoulli_kl_conflict_mask(d_T, d_S, kappa=0.5)
+    assert bool(mask[0, 0, 0].item())  # strong disagreement
+    assert not bool(mask[0, 0, 1].item())  # no disagreement
+
+
+def test_build_spatial_gate_combines_inputs() -> None:
+    """Gate = edit_gate × 1[js>κ] × α_attn (when α_attn provided)."""
+    edit_gate = torch.tensor([[1.0, 1.0, 0.0, 1.0]])
+    d_T = torch.tensor([[[5.0], [5.0], [5.0], [0.0]]])
+    d_S = torch.tensor([[[-5.0], [-5.0], [-5.0], [0.0]]])
+    gate = build_spatial_gate(edit_gate, d_T, d_S, kappa_div=0.05)
+    # Position 0: edit=1, js high ⇒ gate=1.
+    # Position 1: edit=1, js high ⇒ gate=1.
+    # Position 2: edit=0 ⇒ gate=0.
+    # Position 3: edit=1 but js≈0 ⇒ gate=0.
+    assert gate[0, 0].item() == 1.0
+    assert gate[0, 1].item() == 1.0
+    assert gate[0, 2].item() == 0.0
+    assert gate[0, 3].item() == 0.0
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

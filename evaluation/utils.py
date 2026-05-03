@@ -285,6 +285,31 @@ def create_editor(
             ),
             arcfg_non_shared_tokens_only=dcre_cfg.get("arcfg_non_shared_tokens_only", True),
             arcfg_position_threshold=dcre_cfg.get("arcfg_position_threshold", 0.0),
+            # GeoCFG-A2 (ep_ctarcfg) Component A
+            arcfg_mode=dcre_cfg.get("arcfg_mode", "off"),
+            arcfg_source_context_mode=dcre_cfg.get("arcfg_source_context_mode", "same_prefix"),
+            arcfg_negative_direction=dcre_cfg.get("arcfg_negative_direction", "phrase_with_fallback"),
+            arcfg_conflict_signal=dcre_cfg.get("arcfg_conflict_signal", "bernoulli_kl"),
+            arcfg_spatial_gate=dcre_cfg.get("arcfg_spatial_gate", "divergence_only"),
+            arcfg_operator_policy=dcre_cfg.get("arcfg_operator_policy", "prompt_diff_rules"),
+            arcfg_eta0=dcre_cfg.get("arcfg_eta0", 1.0),
+            arcfg_conflict_kappa=dcre_cfg.get("arcfg_conflict_kappa", 0.05),
+            arcfg_div_kappa=dcre_cfg.get("arcfg_div_kappa", 0.05),
+            arcfg_div_aggregate=dcre_cfg.get("arcfg_div_aggregate", "mean"),
+            arcfg_margin=dcre_cfg.get("arcfg_margin", 0.0),
+            arcfg_kl_delta=dcre_cfg.get("arcfg_kl_delta", 0.3),
+            arcfg_l_inf_clamp=dcre_cfg.get("arcfg_l_inf_clamp", 5.0),
+            arcfg_marginal_entropy_match=dcre_cfg.get("arcfg_marginal_entropy_match", False),
+            arcfg_use_attn=dcre_cfg.get("arcfg_use_attn", False),
+            arcfg_attn_entropy_max_ratio=dcre_cfg.get("arcfg_attn_entropy_max_ratio", 0.85),
+            arcfg_attn_min_tokens=dcre_cfg.get("arcfg_attn_min_tokens", 64),
+            arcfg_log_diagnostics=dcre_cfg.get("arcfg_log_diagnostics", True),
+            arcfg_log_drift_k=dcre_cfg.get("arcfg_log_drift_k", True),
+            arcfg_log_attn_entropy=dcre_cfg.get("arcfg_log_attn_entropy", True),
+            arcfg_log_pass1_kl_drift=dcre_cfg.get("arcfg_log_pass1_kl_drift", True),
+            arcfg_strict_parser_fallback_threshold=dcre_cfg.get(
+                "arcfg_strict_parser_fallback_threshold", 0.05
+            ),
             # GeoCFG-Cluster Component B
             mbt_cluster_enabled=dcre_cfg.get("mbt_cluster_enabled", False),
             mbt_cluster_block_size=dcre_cfg.get("mbt_cluster_block_size", 4),
@@ -331,6 +356,11 @@ def call_edit_image(
     scale_schedule: list,
     gt_mask: Optional[torch.Tensor] = None,
     return_intermediates: bool = False,
+    *,
+    original_prompt_raw: Optional[str] = None,
+    editing_prompt_raw: Optional[str] = None,
+    blended_word: Optional[str] = None,
+    editing_type_id: Optional[str] = None,
 ):
     """Call the edit_image method with method-specific parameters.
 
@@ -338,12 +368,22 @@ def call_edit_image(
         editor: The editor instance
         method: Name of the editing method
         image: Input image tensor
-        source_prompt: The source prompt
-        target_prompt: The target prompt
+        source_prompt: The source prompt (bracket-stripped — text-encoder safe)
+        target_prompt: The target prompt (bracket-stripped — text-encoder safe)
         cfg: The Hydra configuration
         scale_schedule: The scale schedule for generation
         gt_mask: Optional ground-truth mask tensor [H, W] for AREdit (1=edit, 0=preserve)
         return_intermediates: If True, return (edited_image, intermediates_dict)
+        original_prompt_raw: Bracket-preserving source prompt for the
+            GeoCFG-A2 (``arcfg_mode=ep_ctarcfg``) edit-phrase parser.
+            Consumed only by ``method == "dcre"``; ignored otherwise.
+        editing_prompt_raw: Bracket-preserving target prompt — same
+            constraint as above.
+        blended_word: PIE-Bench-style blended-word annotation (optional).
+            Forwarded as a hint to the parser.
+        editing_type_id: PIE-Bench category id (string). Recorded for
+            offline slicing only — never consumed by the algorithm
+            (plan §3.4 / §4.6).
 
     Returns:
         The edited image tensor, or (edited_image, intermediates) if return_intermediates
@@ -407,6 +447,11 @@ def call_edit_image(
             gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
             gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
             gt_mask_blur_sigma=edit_cfg.get("gt_mask_blur_sigma", None),
+            # GeoCFG-A2 parser inputs — consumed only when arcfg_mode='ep_ctarcfg'.
+            original_prompt_raw=original_prompt_raw,
+            editing_prompt_raw=editing_prompt_raw,
+            blended_word=blended_word,
+            editing_type_id=editing_type_id,
         )
     elif method == "dcre_scope":
         # DCREScope signature matches DCRE with additional SCOPE state kept on
