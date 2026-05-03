@@ -451,7 +451,11 @@ def worker_inference(
     # GeoCFG-A2 (plan §4.6): reset the parser-fallback counters at the
     # start of each worker so the strict-threshold check fires on this
     # worker's slice in isolation, and only enforce it for the dcre
-    # editor that actually consumes the parser output.
+    # editor that actually consumes the parser output. The
+    # ``last_checked_cat0_total`` sentinel keeps the periodic check
+    # one-shot per cadence — without it, the modulo-20 trigger would
+    # re-fire on every non-cat-0 item between cat-0 example 20 and 21
+    # (each call is a no-op return but the redundancy is wasteful).
     arcfg_check_active = (
         method == "dcre"
         and getattr(editor, "arcfg_mode", "off") == "ep_ctarcfg"
@@ -459,6 +463,7 @@ def worker_inference(
     )
     if arcfg_check_active and hasattr(editor, "reset_arcfg_parser_fallback_stats"):
         editor.reset_arcfg_parser_fallback_stats()
+    last_checked_cat0_total: int = -1
 
     tracker = _ProgressTracker(
         total=len(items),
@@ -480,11 +485,25 @@ def worker_inference(
         blended_word = item.get("blended_word")
         # Normalise to a string so the cat-0 comparison in DCRE
         # (``str(editing_type_id) == "0"``) works for any JSON-source
-        # type — int, str, or float (PIE-Bench may load as int).
+        # type — int, str, or float (PIE-Bench may load as int). A
+        # non-numeric value is logged and treated as ``None`` rather
+        # than crashing the whole worker; the cat-0 comparison would
+        # then fail for that item which is the safer behaviour.
         _eid_raw = item.get("editing_type_id")
-        editing_type_id = (
-            None if _eid_raw is None else str(int(float(_eid_raw)))
-        )
+        if _eid_raw is None:
+            editing_type_id = None
+        else:
+            try:
+                editing_type_id = str(int(float(_eid_raw)))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "[Worker %d] Non-numeric editing_type_id %r for item %s; "
+                    "treating as None (cat-0 abort threshold will not count it).",
+                    worker_idx,
+                    _eid_raw,
+                    key,
+                )
+                editing_type_id = None
 
         output_image_path = output_path / image_path
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
@@ -604,48 +623,50 @@ def worker_inference(
                 except Exception as scope_err:
                     logger.warning(f"Failed to save scope assets for {key}: {scope_err}")
 
-            if not save_scale_images:
-                continue
+            # Save per-scale reconstructed images. We use ``if
+            # save_scale_images:`` rather than the prior
+            # ``if not save_scale_images: continue`` because that
+            # ``continue`` bypassed the GeoCFG-A2 parser-fallback
+            # check at the bottom of the for-loop whenever
+            # ``RUN_FULL_EVAL_SKIP_COMPARISONS=1`` (skip-scale-images
+            # mode), silently disabling the periodic abort.
+            if save_scale_images:
+                try:
+                    from torchvision.utils import save_image as tv_save_image
 
-            # Save per-scale reconstructed images
-            try:
-                from torchvision.utils import save_image as tv_save_image
+                    # Use the image_path stem as key dir (mirror dir structure)
+                    scale_dir = output_path / "scale_images" / Path(image_path).parent / Path(image_path).stem
+                    scale_dir.mkdir(parents=True, exist_ok=True)
 
-                # Use the image_path stem as key dir (mirror dir structure)
-                scale_dir = output_path / "scale_images" / Path(image_path).parent / Path(image_path).stem
-                scale_dir.mkdir(parents=True, exist_ok=True)
+                    # Source per-scale images from cache
+                    if hasattr(editor, "cache") and editor.cache is not None:
+                        _, src_scale_imgs = editor.reconstruct_from_source_cache(editor.cache)
+                        for si, simg in enumerate(src_scale_imgs):
+                            tv_save_image(simg, str(scale_dir / f"src_scale_{si}.png"))
 
-                # Source per-scale images from cache
-                if hasattr(editor, "cache") and editor.cache is not None:
-                    _, src_scale_imgs = editor.reconstruct_from_source_cache(editor.cache)
-                    for si, simg in enumerate(src_scale_imgs):
-                        tv_save_image(simg, str(scale_dir / f"src_scale_{si}.png"))
+                    # Edited per-scale images from intermediates.
+                    if intermediates is not None and "edit_images_per_scale" in intermediates:
+                        edit_scale_imgs = intermediates["edit_images_per_scale"]
+                        for si, eimg in enumerate(edit_scale_imgs):
+                            tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
+                    elif intermediates is not None and "final_indices" in intermediates:
+                        edit_scale_imgs = editor.check_edited_images(intermediates, scale_schedule)
+                        for si, eimg in enumerate(edit_scale_imgs):
+                            tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
 
-                # Edited per-scale images from intermediates.
-                if intermediates is not None and "edit_images_per_scale" in intermediates:
-                    edit_scale_imgs = intermediates["edit_images_per_scale"]
-                    for si, eimg in enumerate(edit_scale_imgs):
-                        tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
-                elif intermediates is not None and "final_indices" in intermediates:
-                    edit_scale_imgs = editor.check_edited_images(intermediates, scale_schedule)
-                    for si, eimg in enumerate(edit_scale_imgs):
-                        tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
+                    # Save change ratios as JSON
+                    if intermediates is not None and "change_ratios" in intermediates:
+                        ratios_path = scale_dir / "change_ratios.json"
+                        with open(ratios_path, "w") as f:
+                            json.dump(intermediates["change_ratios"], f)
 
-                # Save change ratios as JSON
-                if intermediates is not None and "change_ratios" in intermediates:
-                    ratios_path = scale_dir / "change_ratios.json"
-                    with open(ratios_path, "w") as f:
-                        json.dump(intermediates["change_ratios"], f)
-
-                # Save scale info as JSON (resolution, method-specific metadata)
-                if intermediates is not None and "scale_info" in intermediates:
-                    info_path = scale_dir / "scale_info.json"
-                    with open(info_path, "w") as f:
-                        json.dump(intermediates["scale_info"], f)
-
-                # print(f"  Saved per-scale images to {scale_dir}")
-            except Exception as scale_err:
-                logger.warning(f"Failed to save per-scale images: {scale_err}")
+                    # Save scale info as JSON (resolution, method-specific metadata)
+                    if intermediates is not None and "scale_info" in intermediates:
+                        info_path = scale_dir / "scale_info.json"
+                        with open(info_path, "w") as f:
+                            json.dump(intermediates["scale_info"], f)
+                except Exception as scale_err:
+                    logger.warning(f"Failed to save per-scale images: {scale_err}")
 
             # print(f"  Saved to {output_image_path} ({edit_time:.2f}s)")
 
@@ -658,15 +679,19 @@ def worker_inference(
         # GeoCFG-A2 (plan §4.6) periodic parser-fallback abort. Placed
         # OUTSIDE the per-item try/except so a RuntimeError actually
         # halts the worker instead of being swallowed and counted as a
-        # single failed item. The cadence is keyed on cat-0 stats so
-        # the in-loop check fires roughly every 20 cat-0 examples; the
-        # internal ``min_edits`` guard inside the editor method keeps
-        # the abort suppressed until the first 20 cat-0 examples are
-        # seen, regardless of any racing cadence anomaly here.
+        # single failed item. The cadence is keyed on cat-0 stats and
+        # is one-shot per cadence (the ``last_checked_cat0_total``
+        # sentinel prevents re-firing on consecutive non-cat-0 items
+        # between cat-0 example 20 and 21).
         if arcfg_check_active and hasattr(editor, "get_arcfg_parser_fallback_stats"):
             stats = editor.get_arcfg_parser_fallback_stats()
             cat0_total = int(stats["cat0_total"])
-            if cat0_total > 0 and cat0_total % 20 == 0:
+            if (
+                cat0_total > 0
+                and cat0_total % 20 == 0
+                and cat0_total != last_checked_cat0_total
+            ):
+                last_checked_cat0_total = cat0_total
                 editor.check_arcfg_parser_fallback_threshold(min_edits=20)
 
     tracker.stop()
