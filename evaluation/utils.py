@@ -430,11 +430,13 @@ def call_edit_image(
         )
     elif method == "dcre":
         # GeoCFG-A2 (plan §3.1) requires cfg_insertion_layer == 0 so the
-        # per-prompt log-odds are cleanly recoverable from the head. Forward
-        # the model-config value explicitly here so a non-zero override in
-        # ``conf/model/<...>.yaml`` is caught by ``edit_image``'s precondition
-        # check rather than silently masked by the function default.
-        cfg_insertion_layer = int(cfg.model.get("cfg_insertion_layer", 0))
+        # per-prompt log-odds are cleanly recoverable from the head. Use
+        # dot-notation (matches load_models at line 44) so a missing key in
+        # the model config fails fast at startup instead of silently
+        # defaulting to 0 and masking a misconfiguration. The value is
+        # then forwarded into ``edit_image`` so its precondition check can
+        # raise on a non-zero override.
+        cfg_insertion_layer = int(cfg.model.cfg_insertion_layer)
         return editor.edit_image(
             image=image,
             source_prompt=source_prompt,

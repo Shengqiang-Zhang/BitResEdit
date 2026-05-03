@@ -468,5 +468,42 @@ def test_build_spatial_gate_combines_inputs() -> None:
     assert gate[0, 3].item() == 0.0
 
 
+def test_build_spatial_gate_nan_in_edit_gate_does_not_propagate() -> None:
+    """A NaN in ``edit_gate`` at a div-masked-out position must NOT propagate.
+
+    Iteration-1 fix: torch.where replaced ``edit_gate * div_mask``. A
+    div-masked-out position with a NaN edit_gate value is now correctly
+    zeroed instead of producing NaN via 0 * NaN.
+    """
+    edit_gate = torch.tensor([[1.0, float("nan")]])
+    d_T = torch.tensor([[[5.0], [0.0]]])  # pos0 high JS, pos1 low JS
+    d_S = torch.tensor([[[-5.0], [0.0]]])
+    gate = build_spatial_gate(edit_gate, d_T, d_S, kappa_div=0.05)
+    assert gate[0, 0].item() == 1.0
+    assert gate[0, 1].item() == 0.0
+    assert not torch.isnan(gate).any()
+
+
+def test_build_spatial_gate_nan_in_alpha_attn_does_not_propagate() -> None:
+    """A NaN in ``alpha_attn`` at a div-masked-True position must NOT propagate.
+
+    Iteration-2 fix: nan_to_num is applied to alpha_attn before the clamp
+    and torch.where, so a degenerate cross-attention weight does not
+    corrupt the gate.
+    """
+    edit_gate = torch.ones(1, 2)
+    d_T = torch.tensor([[[5.0], [5.0]]])
+    d_S = torch.tensor([[[-5.0], [-5.0]]])
+    alpha_attn = torch.tensor([[float("nan"), 0.5]])
+    gate = build_spatial_gate(
+        edit_gate, d_T, d_S, alpha_attn=alpha_attn, kappa_div=0.05
+    )
+    # Position 0: edit_gate=1, attn=NaN→0 ⇒ gate=0.
+    # Position 1: edit_gate=1, attn=0.5 ⇒ gate=0.5.
+    assert not torch.isnan(gate).any()
+    assert gate[0, 0].item() == 0.0
+    assert gate[0, 1].item() == 0.5
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

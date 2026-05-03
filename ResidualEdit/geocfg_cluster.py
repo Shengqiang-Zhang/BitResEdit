@@ -684,7 +684,13 @@ def build_spatial_gate(
     zero_gate = torch.zeros_like(edit_gate)
     gate = torch.where(div_mask, edit_gate, zero_gate)
     if alpha_attn is not None:
-        attn = alpha_attn.to(gate.dtype).clamp(0.0, 1.0)
+        # Pre-zero NaN in ``alpha_attn`` so a degenerate cross-attention
+        # weight at a div-masked-True position does not propagate NaN
+        # through ``gate * attn``. ``clamp(0, 1)`` of NaN returns NaN
+        # in PyTorch, so the zeroing must happen before the clamp.
+        attn = torch.nan_to_num(
+            alpha_attn.to(gate.dtype), nan=0.0, posinf=1.0, neginf=0.0
+        ).clamp(0.0, 1.0)
         gate = torch.where(div_mask, gate * attn, zero_gate)
     return gate.clamp(0.0, 1.0)
 

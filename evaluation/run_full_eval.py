@@ -478,7 +478,13 @@ def worker_inference(
         original_prompt = original_prompt_raw.replace("[", "").replace("]", "")
         editing_prompt = editing_prompt_raw.replace("[", "").replace("]", "")
         blended_word = item.get("blended_word")
-        editing_type_id = item.get("editing_type_id")
+        # Normalise to a string so the cat-0 comparison in DCRE
+        # (``str(editing_type_id) == "0"``) works for any JSON-source
+        # type — int, str, or float (PIE-Bench may load as int).
+        _eid_raw = item.get("editing_type_id")
+        editing_type_id = (
+            None if _eid_raw is None else str(int(float(_eid_raw)))
+        )
 
         output_image_path = output_path / image_path
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
@@ -552,15 +558,6 @@ def worker_inference(
             save_image(edited_image, str(output_image_path))
             processed += 1
             tracker.advance()
-
-            # GeoCFG-A2 (plan §4.6) parser-fallback abort. Called every
-            # 20 successfully-processed cat-0 examples so a broken data
-            # path (e.g. brackets stripped before the editor sees them)
-            # halts the run early instead of producing 700 corrupted
-            # results. The check is a no-op until cat-0 sample count
-            # reaches min_edits=20.
-            if arcfg_check_active and processed > 0 and processed % 20 == 0:
-                editor.check_arcfg_parser_fallback_threshold(min_edits=20)
 
             # Persist the final replacement gate and GT mask for dcre_scope so
             # downstream reports can render them as stand-alone PNGs.
@@ -657,6 +654,20 @@ def worker_inference(
             failed += 1
             tracker.advance()
             continue
+
+        # GeoCFG-A2 (plan §4.6) periodic parser-fallback abort. Placed
+        # OUTSIDE the per-item try/except so a RuntimeError actually
+        # halts the worker instead of being swallowed and counted as a
+        # single failed item. The cadence is keyed on cat-0 stats so
+        # the in-loop check fires roughly every 20 cat-0 examples; the
+        # internal ``min_edits`` guard inside the editor method keeps
+        # the abort suppressed until the first 20 cat-0 examples are
+        # seen, regardless of any racing cadence anomaly here.
+        if arcfg_check_active and hasattr(editor, "get_arcfg_parser_fallback_stats"):
+            stats = editor.get_arcfg_parser_fallback_stats()
+            cat0_total = int(stats["cat0_total"])
+            if cat0_total > 0 and cat0_total % 20 == 0:
+                editor.check_arcfg_parser_fallback_threshold(min_edits=20)
 
     tracker.stop()
 
