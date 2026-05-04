@@ -824,6 +824,9 @@ def project_logodds_bernkl_tr(
     return d_g.to(d_raw.dtype), diag
 
 
+_VALID_ARCFG_NEG_DIRECTIONS = ("phrase_contrast", "full_prompt", "sign_injected")
+
+
 def apply_ep_ctarcfg(
     *,
     d_T: torch.Tensor,
@@ -839,6 +842,9 @@ def apply_ep_ctarcfg(
     kl_delta: float = 0.3,
     l_inf_clamp: float = 5.0,
     n_newton_steps: int = 4,
+    arcfg_neg_direction: str = "phrase_contrast",
+    arcfg_sign_inject_magnitude: float = 2.0,
+    arcfg_diagnostics_active: bool = False,
 ) -> Tuple[torch.Tensor, dict]:
     """Phrase-Contrast Bernoulli AR-CFG with locked anchors and Bernoulli-KL TR.
 
@@ -856,6 +862,21 @@ def apply_ep_ctarcfg(
     All inputs and outputs are per-bit log-odds tensors of shape
     ``[B, P_k, D]``. The KL math runs in fp32 even when callers pass bf16
     log-odds; the result is cast back to ``d_T.dtype`` before returning.
+
+    DEBUG-ONLY parameters (plan §11.9 head-diagnostic ablation):
+        arcfg_neg_direction: One of ``"phrase_contrast"`` / ``"full_prompt"``
+            / ``"sign_injected"``. Default ``"phrase_contrast"`` defers to
+            ``use_phrase_contrast`` (production behaviour); set explicitly
+            only when running the §11.9 cells. ``"full_prompt"`` forces the
+            full-prompt fallback regardless of ``use_phrase_contrast``;
+            ``"sign_injected"`` replaces ``Δℓ_neg_raw`` with
+            ``sign(Δℓ_S_edit − Δℓ_T) · arcfg_sign_inject_magnitude``.
+        arcfg_sign_inject_magnitude: Magnitude C used by the
+            ``"sign_injected"`` branch (cell C uses 2.0, cell C′ uses 5.0).
+        arcfg_diagnostics_active: Caller assertion that
+            ``arcfg_log_diagnostics == True`` in the runner config; required
+            (asserted) when ``arcfg_neg_direction == "sign_injected"`` so
+            the debug branch is never reachable in a production run.
     """
     if cfg_scale <= 0:
         raise ValueError(f"cfg_scale must be positive, got {cfg_scale}")
@@ -863,16 +884,56 @@ def apply_ep_ctarcfg(
         raise ValueError(f"tau must be positive, got {tau}")
     if margin < 0:
         raise ValueError(f"margin must be non-negative, got {margin}")
+    if arcfg_neg_direction not in _VALID_ARCFG_NEG_DIRECTIONS:
+        raise ValueError(
+            f"arcfg_neg_direction must be one of {_VALID_ARCFG_NEG_DIRECTIONS}, "
+            f"got {arcfg_neg_direction!r}"
+        )
+    if arcfg_sign_inject_magnitude <= 0:
+        raise ValueError(
+            "arcfg_sign_inject_magnitude must be positive, got "
+            f"{arcfg_sign_inject_magnitude}"
+        )
     target_dtype = d_T.dtype
     d_T_f = d_T.float()
     d_null_f = d_null.float()
     d_S_edit_f = d_S_edit.float()
     # Post-τ unguided target log-odds.
     d_T_cfg = (d_T_f + (float(cfg_scale) - 1.0) * (d_T_f - d_null_f)) / float(tau)
-    if use_phrase_contrast:
-        d_neg_raw = d_S_phrase.float() - d_T_phrase.float()
-    else:
+    # Δℓ_neg_raw branch selection (plan §3.3 + §11.9.1).
+    if arcfg_neg_direction == "sign_injected":
+        # §11.9 cell C / C′: replace Δℓ_neg with a sign-only injection at
+        # a pinned magnitude. Diagnostic-only path (asserted below); the
+        # production path never reaches this branch.
+        assert arcfg_diagnostics_active, (
+            "arcfg_neg_direction='sign_injected' is reachable only when "
+            "the runner config has arcfg_log_diagnostics=True (plan §11.9.5)"
+        )
+        d_neg_raw = (
+            torch.sign(d_S_edit_f - d_T_f)
+            * float(arcfg_sign_inject_magnitude)
+        )
+        neg_direction_mode = "sign_injected"
+    elif arcfg_neg_direction == "full_prompt":
+        # §11.9 cell B: force the full-prompt fallback on every example,
+        # regardless of the per-edit ``use_phrase_contrast`` choice.
         d_neg_raw = d_S_edit_f - d_T_f
+        neg_direction_mode = "full_prompt"
+    else:
+        # Default ``"phrase_contrast"`` defers to use_phrase_contrast — the
+        # production path. Cell A of §11.9 lands here with the same
+        # per-edit decision as the §11.2 permissive run, so cell A is a
+        # byte-identical regression of §11.2.
+        if use_phrase_contrast:
+            d_neg_raw = d_S_phrase.float() - d_T_phrase.float()
+            neg_direction_mode = "phrase"
+        else:
+            d_neg_raw = d_S_edit_f - d_T_f
+            neg_direction_mode = "full_prompt"
+    # Capture |Δℓ_neg_raw| BEFORE the magnitude gate and trust region so
+    # cell-A vs cell-B vs cell-C comparisons isolate the head-side signal
+    # (plan §11.9.2).
+    mean_abs_d_neg_raw = float(d_neg_raw.abs().mean().item())
     if margin > 0:
         mag_mask = d_neg_raw.abs() > float(margin)
         d_neg = torch.where(mag_mask, d_neg_raw, torch.zeros_like(d_neg_raw))
@@ -905,7 +966,10 @@ def apply_ep_ctarcfg(
         "mean_prob_shift": float(mean_prob_shift),
         "mean_eta_kpb": float(eta_f.mean().item()),
         "use_phrase_contrast": bool(use_phrase_contrast),
-        "neg_direction_mode": "phrase" if use_phrase_contrast else "full_prompt",
+        "neg_direction_mode": neg_direction_mode,
+        "mean_abs_d_neg_raw": mean_abs_d_neg_raw,
+        "arcfg_neg_direction": arcfg_neg_direction,
+        "arcfg_sign_inject_magnitude": float(arcfg_sign_inject_magnitude),
     }
     return d_g.to(target_dtype), diag
 

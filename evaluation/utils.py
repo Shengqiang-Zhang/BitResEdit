@@ -310,6 +310,13 @@ def create_editor(
             arcfg_strict_parser_fallback_threshold=dcre_cfg.get(
                 "arcfg_strict_parser_fallback_threshold", 0.05
             ),
+            # §11.9 head-diagnostic knobs (DEBUG-ONLY).
+            arcfg_neg_direction_debug=dcre_cfg.get(
+                "arcfg_neg_direction_debug", None
+            ),
+            arcfg_sign_inject_magnitude=dcre_cfg.get(
+                "arcfg_sign_inject_magnitude", 2.0
+            ),
             # GeoCFG-Cluster Component B
             mbt_cluster_enabled=dcre_cfg.get("mbt_cluster_enabled", False),
             mbt_cluster_block_size=dcre_cfg.get("mbt_cluster_block_size", 4),
