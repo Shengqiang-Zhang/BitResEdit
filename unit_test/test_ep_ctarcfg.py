@@ -28,6 +28,7 @@ from ResidualEdit.geocfg_cluster import (  # noqa: E402  (after sys.path tweak)
     bernoulli_kl_conflict_mask,
     bernoulli_kl_logodds,
     build_spatial_gate,
+    compute_arcfg_v1_diagnostics,
     compute_positionwise_eta,
     logodds_to_two_class_logits,
     parse_edit_phrases,
@@ -331,6 +332,334 @@ def test_apply_ep_ctarcfg_l_inf_clamp_fires() -> None:
     assert deviation <= clamp + 1e-5, (
         f"L∞ clamp did not fire: deviation {deviation:.4f} > clamp {clamp}"
     )
+
+
+def test_compute_arcfg_v1_diagnostics_schema_and_values() -> None:
+    """Plan §11.11.6: the v1-side diag helper produces the SAME schema
+    that ``apply_ep_ctarcfg`` returns so the runner aggregator and
+    report builder consume both with one schema. Sanity-check:
+
+        * all required §11.11 fields present and JSON-friendly scalars;
+        * quartile ordering p25 ≤ median ≤ p75 (strict equality OK for
+          degenerate constant inputs);
+        * argmax_flip_rate ∈ [0, 1];
+        * mean_per_bit_kl ≥ 0 and matches the bernoulli-KL convention
+          on the converted log-odds.
+    """
+    torch.manual_seed(11)
+    B, L, D = 2, 32, 4
+    pre = torch.randn(B, L * D, 2) * 1.5
+    post = pre + torch.randn(B, L * D, 2) * 0.4
+    src = torch.randn(B, L * D, 2) * 1.5
+    neg = torch.randn(B, L * D, 2) * 1.5
+    diag = compute_arcfg_v1_diagnostics(
+        pre_arcfg_logits_gen=pre,
+        post_arcfg_logits_gen=post,
+        src_logits=src,
+        neg_logits=neg,
+        eta_k=1.0,
+        tau=1.5,
+    )
+    required = (
+        "argmax_flip_rate",
+        "mean_per_bit_kl",
+        "mean_prob_shift",
+        "mean_abs_d_neg_raw",
+        "mean_abs_d_T_cfg",
+        "median_abs_d_T_cfg",
+        "p25_abs_d_T_cfg",
+        "p75_abs_d_T_cfg",
+        "median_abs_d_neg_raw",
+        "p25_abs_d_neg_raw",
+        "p75_abs_d_neg_raw",
+        "frac_d_T_cfg_gt_5",
+        "ratio_k",
+        "neg_direction_mode",
+        "n_bits_active",
+    )
+    for key in required:
+        assert key in diag, f"v1 diag missing field {key!r}"
+    assert diag["neg_direction_mode"] == "v1_source_negative"
+    assert diag["n_bits_active"] == B * L * D
+    assert diag["p25_abs_d_T_cfg"] <= diag["median_abs_d_T_cfg"] <= diag["p75_abs_d_T_cfg"]
+    assert (
+        diag["p25_abs_d_neg_raw"]
+        <= diag["median_abs_d_neg_raw"]
+        <= diag["p75_abs_d_neg_raw"]
+    )
+    assert 0.0 <= diag["argmax_flip_rate"] <= 1.0
+    assert 0.0 <= diag["frac_d_T_cfg_gt_5"] <= 1.0
+    assert diag["mean_per_bit_kl"] >= 0.0
+    expected_ratio = diag["median_abs_d_neg_raw"] / max(
+        diag["median_abs_d_T_cfg"], 1e-12
+    )
+    assert math.isclose(diag["ratio_k"], expected_ratio, rel_tol=1e-6, abs_tol=1e-9)
+
+
+def test_compute_arcfg_v1_diagnostics_ratio_k_is_tau_invariant() -> None:
+    """ratio_k is the dimensionless signal-sufficiency index — under τ →
+    cτ both numerator (median |d_neg/τ|) and denominator (median |d_T_cfg|)
+    scale by 1/c, so ratio_k must stay invariant. Plan §11.11.2 names
+    this property explicitly; the v1 helper enforces it by dividing
+    d_neg_raw by τ before quartile computation.
+    """
+    torch.manual_seed(42)
+    pre = torch.randn(1, 32, 2) * 2.0
+    post = pre + 0.1
+    src = torch.randn(1, 32, 2) * 1.5
+    neg = torch.randn(1, 32, 2) * 1.5
+    diag_tau1 = compute_arcfg_v1_diagnostics(
+        pre_arcfg_logits_gen=pre,
+        post_arcfg_logits_gen=post,
+        src_logits=src,
+        neg_logits=neg,
+        eta_k=1.0,
+        tau=1.0,
+    )
+    diag_tau2 = compute_arcfg_v1_diagnostics(
+        pre_arcfg_logits_gen=pre,
+        post_arcfg_logits_gen=post,
+        src_logits=src,
+        neg_logits=neg,
+        eta_k=1.0,
+        tau=2.0,
+    )
+    assert math.isclose(
+        diag_tau1["ratio_k"], diag_tau2["ratio_k"], rel_tol=1e-5
+    ), (
+        f"ratio_k must be τ-invariant; got {diag_tau1['ratio_k']!r} at τ=1 vs "
+        f"{diag_tau2['ratio_k']!r} at τ=2"
+    )
+
+
+def test_apply_ep_ctarcfg_section11p11_ratio_k_is_tau_invariant() -> None:
+    """ep_ctarcfg's ratio_k must also be τ-invariant — same physics as
+    the v1 helper. The post-τ |d_neg_raw / τ| convention applies on
+    both paths so cross-path comparison is meaningful (plan §11.11.6
+    sanity check uses the same field name).
+    """
+    torch.manual_seed(43)
+    d_T = torch.randn(1, 8, 4) * 2.5
+    d_null = torch.randn(1, 8, 4) * 2.0
+    d_S_edit = torch.randn(1, 8, 4) * 2.0
+    d_T_phrase = torch.randn(1, 8, 4) * 1.5
+    d_S_phrase = torch.randn(1, 8, 4) * 1.5
+    eta = torch.full_like(d_T, 0.5)
+    common = dict(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        use_phrase_contrast=True,
+        kl_delta=0.3,
+        l_inf_clamp=5.0,
+    )
+    _, diag_tau1 = apply_ep_ctarcfg(tau=1.0, **common)
+    _, diag_tau2 = apply_ep_ctarcfg(tau=2.0, **common)
+    assert math.isclose(
+        diag_tau1["ratio_k"], diag_tau2["ratio_k"], rel_tol=1e-5
+    ), (
+        f"ep_ctarcfg ratio_k must be τ-invariant; got {diag_tau1['ratio_k']!r} "
+        f"at τ=1 vs {diag_tau2['ratio_k']!r} at τ=2"
+    )
+
+
+def test_compute_arcfg_v1_diagnostics_position_mask_restriction() -> None:
+    """When a position mask is supplied, diagnostics only count active
+    bits — both the mean / quartile statistics and the n_bits_active
+    count narrow accordingly. Empty masks return zero scalars.
+    """
+    torch.manual_seed(17)
+    B, L, D = 1, 16, 4
+    pre = torch.randn(B, L * D, 2) * 2.0
+    post = pre.clone()
+    src = torch.randn(B, L * D, 2) * 2.0
+    neg = torch.randn(B, L * D, 2) * 2.0
+    half = L * D // 2
+    mask = torch.zeros(B, L * D, 1)
+    mask[:, :half, :] = 1.0
+    diag = compute_arcfg_v1_diagnostics(
+        pre_arcfg_logits_gen=pre,
+        post_arcfg_logits_gen=post,
+        src_logits=src,
+        neg_logits=neg,
+        eta_k=0.5,
+        tau=1.0,
+        position_mask=mask,
+    )
+    assert diag["n_bits_active"] == half * B
+    # Empty mask path.
+    diag_empty = compute_arcfg_v1_diagnostics(
+        pre_arcfg_logits_gen=pre,
+        post_arcfg_logits_gen=post,
+        src_logits=src,
+        neg_logits=neg,
+        eta_k=0.5,
+        tau=1.0,
+        position_mask=torch.zeros_like(mask),
+    )
+    assert diag_empty["n_bits_active"] == 0
+    assert diag_empty["argmax_flip_rate"] == 0.0
+    assert diag_empty["ratio_k"] == 0.0
+
+
+def test_apply_ep_ctarcfg_section11p11_distribution_fields() -> None:
+    """Plan §11.11.2: diag dict carries |d_T_cfg| / |d_neg_raw| quartiles,
+    frac_d_T_cfg_gt_5, and ratio_k. The fields must be:
+
+        * present in the returned dict;
+        * non-negative scalars;
+        * ordered so p25 ≤ median ≤ p75 (strict equality is allowed for
+          degenerate constant inputs);
+        * frac_d_T_cfg_gt_5 ∈ [0, 1];
+        * ratio_k = median_abs_d_neg_raw / median_abs_d_T_cfg
+          (within fp32 noise, with the eps floor).
+    """
+    torch.manual_seed(7)
+    # Diverse non-constant inputs so quartiles separate cleanly.
+    d_T = torch.randn(1, 8, 4) * 3.0
+    d_null = torch.randn(1, 8, 4) * 2.0
+    d_S_edit = torch.randn(1, 8, 4) * 2.0
+    d_T_phrase = torch.randn(1, 8, 4) * 1.5
+    d_S_phrase = torch.randn(1, 8, 4) * 1.5
+    eta = torch.full_like(d_T, 0.5)
+    _, diag = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=0.3,
+        l_inf_clamp=5.0,
+    )
+    required = (
+        "mean_abs_d_T_cfg",
+        "median_abs_d_T_cfg",
+        "p25_abs_d_T_cfg",
+        "p75_abs_d_T_cfg",
+        "median_abs_d_neg_raw",
+        "p25_abs_d_neg_raw",
+        "p75_abs_d_neg_raw",
+        "frac_d_T_cfg_gt_5",
+        "ratio_k",
+    )
+    for key in required:
+        assert key in diag, f"diag missing §11.11 field {key!r}"
+        assert isinstance(diag[key], float), f"{key} is not a Python float"
+        assert diag[key] >= 0.0, f"{key} = {diag[key]} < 0"
+    # n_bits_active must be present on the ep_ctarcfg path too, with the
+    # same semantics as the v1 helper, so the runner aggregator handles
+    # both paths through one schema (plan §11.11.6 reviewer note).
+    assert "n_bits_active" in diag and isinstance(diag["n_bits_active"], int)
+    assert diag["n_bits_active"] == d_T.numel()
+    assert diag["p25_abs_d_T_cfg"] <= diag["median_abs_d_T_cfg"] <= diag["p75_abs_d_T_cfg"]
+    assert (
+        diag["p25_abs_d_neg_raw"]
+        <= diag["median_abs_d_neg_raw"]
+        <= diag["p75_abs_d_neg_raw"]
+    )
+    assert 0.0 <= diag["frac_d_T_cfg_gt_5"] <= 1.0
+    expected_ratio = diag["median_abs_d_neg_raw"] / max(
+        diag["median_abs_d_T_cfg"], 1e-12
+    )
+    assert math.isclose(diag["ratio_k"], expected_ratio, rel_tol=1e-6, abs_tol=1e-9)
+
+
+def test_apply_ep_ctarcfg_section11p11_empty_bit_population() -> None:
+    """Empty-population short-circuit (plan §11.11 reviewer note). The
+    function must return zero §11.11 scalars rather than crashing in
+    torch.quantile when ``B*P_k*D == 0``. Mirrors the v1 helper's
+    empty-mask path so the schema is symmetric.
+    """
+    d_T = torch.zeros(0, 0, 0)
+    d_null = torch.zeros(0, 0, 0)
+    d_S_edit = torch.zeros(0, 0, 0)
+    d_T_phrase = torch.zeros(0, 0, 0)
+    d_S_phrase = torch.zeros(0, 0, 0)
+    eta = torch.zeros(0, 0, 0)
+    _, diag = apply_ep_ctarcfg(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=0.3,
+        l_inf_clamp=5.0,
+    )
+    assert diag["n_bits_active"] == 0
+    for f in (
+        "median_abs_d_T_cfg",
+        "p25_abs_d_T_cfg",
+        "p75_abs_d_T_cfg",
+        "median_abs_d_neg_raw",
+        "p25_abs_d_neg_raw",
+        "p75_abs_d_neg_raw",
+        "mean_abs_d_T_cfg",
+        "frac_d_T_cfg_gt_5",
+        "ratio_k",
+    ):
+        assert diag[f] == 0.0, f"{f} should be 0.0 on empty input, got {diag[f]}"
+
+
+def test_apply_ep_ctarcfg_section11p11_d_T_cfg_invariant_across_neg_branches() -> None:
+    """|d_T_cfg| does not depend on the Δℓ_neg branch (plan §11.11.3 cell-B
+    regression sentinel). Phrase-contrast and full_prompt cells must
+    produce byte-equivalent ``mean/median/p25/p75 |d_T_cfg|`` and
+    ``frac_d_T_cfg_gt_5`` because d_T_cfg is computed only from
+    ``d_T``, ``d_null``, ``cfg_scale``, ``tau`` — none of which differ
+    between the two cells. ``|d_neg_raw|`` quartiles are expected to
+    differ because the branch *does* change Δℓ_neg.
+    """
+    torch.manual_seed(13)
+    d_T = torch.randn(1, 6, 5) * 2.5
+    d_null = torch.randn(1, 6, 5) * 2.0
+    d_S_edit = torch.randn(1, 6, 5) * 2.0
+    d_T_phrase = torch.randn(1, 6, 5) * 1.5
+    d_S_phrase = torch.randn(1, 6, 5) * 1.5
+    eta = torch.full_like(d_T, 0.4)
+    common_kwargs = dict(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=0.3,
+        l_inf_clamp=5.0,
+    )
+    _, diag_phrase = apply_ep_ctarcfg(
+        arcfg_neg_direction="phrase_contrast", **common_kwargs
+    )
+    _, diag_full = apply_ep_ctarcfg(
+        arcfg_neg_direction="full_prompt", **common_kwargs
+    )
+    for key in (
+        "mean_abs_d_T_cfg",
+        "median_abs_d_T_cfg",
+        "p25_abs_d_T_cfg",
+        "p75_abs_d_T_cfg",
+        "frac_d_T_cfg_gt_5",
+    ):
+        assert math.isclose(
+            diag_phrase[key], diag_full[key], rel_tol=1e-7, abs_tol=1e-9
+        ), (
+            f"{key} differs across Δℓ_neg branches: "
+            f"phrase={diag_phrase[key]!r}, full_prompt={diag_full[key]!r}"
+        )
 
 
 def test_apply_ep_ctarcfg_neg_direction_mode_diagnostic() -> None:

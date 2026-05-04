@@ -139,6 +139,193 @@ def apply_arcfg_logits(
     return arcfg_logits.to(original_dtype)
 
 
+def compute_arcfg_v1_diagnostics(
+    *,
+    pre_arcfg_logits_gen: torch.Tensor,
+    post_arcfg_logits_gen: torch.Tensor,
+    src_logits: torch.Tensor,
+    neg_logits: torch.Tensor,
+    eta_k: float,
+    tau: float,
+    position_mask: Optional[torch.Tensor] = None,
+) -> dict:
+    """Compute §11.11 distribution diagnostics on the v1 source-negative
+    AR-CFG path. Mirrors ``apply_ep_ctarcfg``'s diag schema so the same
+    runner aggregator and report builder can consume both.
+
+    The v1 path operates on PRE-τ two-class logits; the §11.11 diag fields
+    are defined on POST-τ log-odds. We compute both:
+
+        * ``d_T_cfg_v1 = (pre_arcfg[..., 1] − pre_arcfg[..., 0]) / τ``
+        * ``d_g_v1     = (post_arcfg[..., 1] − post_arcfg[..., 0]) / τ``
+        * ``d_neg_raw_v1 = (src[..., 1] − src[..., 0]) − (neg[..., 1] − neg[..., 0])``
+
+    The PRE-τ ``d_neg_raw_v1`` matches ``apply_ep_ctarcfg``'s
+    ``d_neg_raw`` convention (also pre-τ in the ratio formula).
+
+    ``argmax_flip_rate``, ``mean_per_bit_kl``, ``mean_prob_shift`` follow
+    the ep_ctarcfg definitions but are evaluated against the v1 pre-arcfg
+    log-odds rather than the ep_ctarcfg post-τ ``d_T_cfg``. v1 has no
+    trust-region projector, so ``mean_alpha`` and ``frac_kl_clipped`` are
+    set to placeholder values (``1.0`` and ``0.0`` respectively) for
+    schema parity.
+
+    Args:
+        pre_arcfg_logits_gen: 2-class logits before AR-CFG, shape
+            ``[B, L*D, 2]`` (the PRE-τ CFG-merged target).
+        post_arcfg_logits_gen: 2-class logits after AR-CFG, same shape.
+        src_logits: Source-prompt 2-class logits (same shape).
+        neg_logits: Null/negative-prompt 2-class logits (same shape).
+        eta_k: Negative-source coefficient at the current scale.
+        tau: Sampling temperature applied AFTER apply_arcfg_logits.
+        position_mask: Optional ``[B, L*D, 1]`` (broadcastable) mask used
+            during AR-CFG; when supplied, the diagnostics are restricted
+            to active positions so the v1 vs ep_ctarcfg comparison is on
+            the same bit population.
+
+    Returns:
+        A dict with the same §11.11 fields ``apply_ep_ctarcfg.diag``
+        produces, suitable for the per-scale aggregator.
+    """
+    if tau <= 0:
+        raise ValueError(f"tau must be positive, got {tau}")
+    pre_f = pre_arcfg_logits_gen.detach().float()
+    post_f = post_arcfg_logits_gen.detach().float()
+    src_f = src_logits.detach().float()
+    neg_f = neg_logits.detach().float()
+    d_T_cfg = (pre_f[..., 1] - pre_f[..., 0]) / float(tau)
+    d_g = (post_f[..., 1] - post_f[..., 0]) / float(tau)
+    d_S = src_f[..., 1] - src_f[..., 0]
+    d_neg_logits = neg_f[..., 1] - neg_f[..., 0]
+    d_neg_raw = d_S - d_neg_logits
+    if position_mask is not None:
+        # Broadcast the [B, L*D, 1] mask to [B, L*D]; the > 0 check makes
+        # the comparison numerically identical to apply_arcfg_logits's
+        # active-position selection.
+        mask_2d = (position_mask.detach().float().squeeze(-1) > 0)
+        if mask_2d.any():
+            d_T_cfg = d_T_cfg[mask_2d]
+            d_g = d_g[mask_2d]
+            d_neg_raw = d_neg_raw[mask_2d]
+        else:
+            # No active positions ⇒ diagnostics are degenerate; return
+            # zeros so the aggregator does not divide by zero.
+            zero = float(0.0)
+            return {
+                "argmax_flip_rate": zero,
+                "mean_per_bit_kl": zero,
+                "mean_prob_shift": zero,
+                "mean_eta_kpb": float(eta_k),
+                "use_phrase_contrast": False,
+                "neg_direction_mode": "v1_source_negative",
+                "mean_abs_d_neg_raw": zero,
+                "arcfg_neg_direction": "v1",
+                "arcfg_sign_inject_magnitude": 0.0,
+                "mean_alpha": 1.0,
+                "frac_kl_clipped": 0.0,
+                "frac_at_unit_alpha": 1.0,
+                "mean_abs_d_T_cfg": zero,
+                "median_abs_d_T_cfg": zero,
+                "p25_abs_d_T_cfg": zero,
+                "p75_abs_d_T_cfg": zero,
+                "median_abs_d_neg_raw": zero,
+                "p25_abs_d_neg_raw": zero,
+                "p75_abs_d_neg_raw": zero,
+                "frac_d_T_cfg_gt_5": zero,
+                "ratio_k": zero,
+                "n_bits_active": 0,
+            }
+    abs_d_T_cfg_flat = d_T_cfg.reshape(-1).abs()
+    # ratio_k is computed against the post-τ |d_neg_raw / τ| so the index
+    # stays τ-invariant: under τ → cτ, both d_T_cfg and (d_neg_raw / τ)
+    # scale by 1/c, leaving the ratio unchanged. Divide ahead of the
+    # quartile call so all post-τ magnitudes share the same scale.
+    abs_d_neg_raw_flat = (d_neg_raw / float(tau)).reshape(-1).abs()
+    n_bits_active_local = int(abs_d_T_cfg_flat.numel())
+    if n_bits_active_local == 0:
+        # Empty bit population — return zero scalars consistent with the
+        # ep_ctarcfg path's early-return on n_bits_active == 0 (plan
+        # §11.11 reviewer note).
+        zero = float(0.0)
+        return {
+            "argmax_flip_rate": zero,
+            "mean_per_bit_kl": zero,
+            "mean_prob_shift": zero,
+            "mean_eta_kpb": float(eta_k),
+            "use_phrase_contrast": False,
+            "neg_direction_mode": "v1_source_negative",
+            "mean_abs_d_neg_raw": zero,
+            "arcfg_neg_direction": "v1",
+            "arcfg_sign_inject_magnitude": 0.0,
+            "mean_alpha": 1.0,
+            "frac_kl_clipped": 0.0,
+            "frac_at_unit_alpha": 1.0,
+            "mean_abs_d_T_cfg": zero,
+            "median_abs_d_T_cfg": zero,
+            "p25_abs_d_T_cfg": zero,
+            "p75_abs_d_T_cfg": zero,
+            "median_abs_d_neg_raw": zero,
+            "p25_abs_d_neg_raw": zero,
+            "p75_abs_d_neg_raw": zero,
+            "frac_d_T_cfg_gt_5": zero,
+            "ratio_k": zero,
+            "n_bits_active": 0,
+        }
+    p_g = torch.sigmoid(d_g)
+    p_T_cfg = torch.sigmoid(d_T_cfg)
+    argmax_flip = float(((d_g > 0) != (d_T_cfg > 0)).float().mean().item())
+    mean_kl = float(bernoulli_kl_logodds(d_g, d_T_cfg).mean().item())
+    mean_prob_shift = float((p_g - p_T_cfg).abs().mean().item())
+    # mean_abs_d_neg_raw is the pre-τ mean (matches §11.9 schema for
+    # backward compatibility). The post-τ |d_neg_raw / τ| is exposed
+    # through median_abs_d_neg_raw / quartiles below.
+    mean_abs_d_neg_raw = float(d_neg_raw.abs().mean().item())
+    quartile_q = torch.tensor(
+        [0.25, 0.5, 0.75],
+        device=abs_d_T_cfg_flat.device,
+        dtype=abs_d_T_cfg_flat.dtype,
+    )
+    q_d_T_cfg = torch.quantile(abs_d_T_cfg_flat, quartile_q)
+    q_d_neg_raw = torch.quantile(abs_d_neg_raw_flat, quartile_q)
+    p25_abs_d_T_cfg = float(q_d_T_cfg[0].item())
+    median_abs_d_T_cfg = float(q_d_T_cfg[1].item())
+    p75_abs_d_T_cfg = float(q_d_T_cfg[2].item())
+    p25_abs_d_neg_raw = float(q_d_neg_raw[0].item())
+    median_abs_d_neg_raw = float(q_d_neg_raw[1].item())
+    p75_abs_d_neg_raw = float(q_d_neg_raw[2].item())
+    mean_abs_d_T_cfg = float(abs_d_T_cfg_flat.mean().item())
+    frac_d_T_cfg_gt_5 = float(
+        (abs_d_T_cfg_flat > _HARD_LOGIT_THRESHOLD).float().mean().item()
+    )
+    ratio_k = float(median_abs_d_neg_raw / max(median_abs_d_T_cfg, 1e-12))
+    return {
+        "argmax_flip_rate": argmax_flip,
+        "mean_per_bit_kl": mean_kl,
+        "mean_prob_shift": mean_prob_shift,
+        "mean_eta_kpb": float(eta_k),
+        "use_phrase_contrast": False,
+        "neg_direction_mode": "v1_source_negative",
+        "mean_abs_d_neg_raw": mean_abs_d_neg_raw,
+        "arcfg_neg_direction": "v1",
+        "arcfg_sign_inject_magnitude": 0.0,
+        # TR-projector placeholders so the schema matches ep_ctarcfg.
+        "mean_alpha": 1.0,
+        "frac_kl_clipped": 0.0,
+        "frac_at_unit_alpha": 1.0,
+        # §11.11 distribution diagnostics.
+        "mean_abs_d_T_cfg": mean_abs_d_T_cfg,
+        "median_abs_d_T_cfg": median_abs_d_T_cfg,
+        "p25_abs_d_T_cfg": p25_abs_d_T_cfg,
+        "p75_abs_d_T_cfg": p75_abs_d_T_cfg,
+        "median_abs_d_neg_raw": median_abs_d_neg_raw,
+        "p25_abs_d_neg_raw": p25_abs_d_neg_raw,
+        "p75_abs_d_neg_raw": p75_abs_d_neg_raw,
+        "frac_d_T_cfg_gt_5": frac_d_T_cfg_gt_5,
+        "ratio_k": ratio_k,
+        "n_bits_active": int(abs_d_T_cfg_flat.numel()),
+    }
+
+
 def build_arcfg_position_mask(
     gate_native: torch.Tensor,
     bit_dim: int,
@@ -824,6 +1011,14 @@ def project_logodds_bernkl_tr(
     return d_g.to(d_raw.dtype), diag
 
 
+# Threshold separating "structurally hard" post-τ logits from those a
+# kl_delta=0.3-bounded local tilt can flip. Pinned at 5.0 by plan §11.11.2:
+# a Bernoulli prior with |d| > 5 has p > σ(5) ≈ 0.9933, and KL(σ(0)∥σ(5)) ≈
+# 5.005 nats, way above kl_delta=0.3 ⇒ a single-step TR-bounded perturbation
+# cannot move it across the decision boundary.
+_HARD_LOGIT_THRESHOLD = 5.0
+
+
 _VALID_ARCFG_NEG_DIRECTIONS = ("phrase_contrast", "full_prompt", "sign_injected")
 
 
@@ -877,6 +1072,31 @@ def apply_ep_ctarcfg(
             ``arcfg_log_diagnostics == True`` in the runner config; required
             (asserted) when ``arcfg_neg_direction == "sign_injected"`` so
             the debug branch is never reachable in a production run.
+
+    Diagnostic-only fields added in plan §11.11 (per-scale |d_T_cfg| vs
+    |Δℓ_neg| distribution diagnostic). These describe the post-τ
+    unguided log-odds prior strength (``|d_T_cfg|``) and the post-τ
+    negative direction magnitude (``|d_neg_raw / τ|``) for the bits
+    handled by this single per-scale call. ``d_neg_raw`` is divided by
+    τ before quartile / mean computation so the resulting ``ratio_k``
+    stays τ-invariant (under τ → cτ both numerator and denominator
+    scale by 1/c). The fields are written to the returned ``diag``
+    dict and MUST NOT alter the guided log-odds path:
+
+        ``mean_abs_d_T_cfg``, ``median_abs_d_T_cfg``,
+        ``p25_abs_d_T_cfg``, ``p75_abs_d_T_cfg``,
+        ``median_abs_d_neg_raw``, ``p25_abs_d_neg_raw``,
+        ``p75_abs_d_neg_raw``, ``frac_d_T_cfg_gt_5``, ``ratio_k``,
+        ``n_bits_active``.
+
+    The legacy ``mean_abs_d_neg_raw`` field is kept on the **pre-τ**
+    convention for backward compatibility with §11.9 / §5.4 baselines;
+    the §11.11 quartile fields above use the post-τ convention.
+
+    The runner's per-scale aggregator
+    (``scripts/section11p9_head_diagnostic.py``) collects these scalars
+    across calls into the length-K ``per_scale_*`` lists used by the
+    §11.11 figure and decision rules.
     """
     if cfg_scale <= 0:
         raise ValueError(f"cfg_scale must be positive, got {cfg_scale}")
@@ -955,6 +1175,60 @@ def apply_ep_ctarcfg(
     argmax_flip = ((d_g > 0) != (d_T_cfg > 0)).float().mean().item()
     mean_kl = bernoulli_kl_logodds(d_g.float(), d_T_cfg).mean().item()
     mean_prob_shift = (p_g - p_T_cfg).abs().mean().item()
+    # §11.11 distribution diagnostics on the post-τ logit prior
+    # |d_T_cfg| and the post-τ negative-direction magnitude
+    # |d_neg_raw / τ|. The negative direction is divided by τ here so
+    # the resulting ``ratio_k`` is τ-invariant (under τ → cτ both
+    # numerator and denominator scale by 1/c, leaving the index
+    # unchanged); the plan §11.11.2 calls it the "dimensionless
+    # signal-sufficiency index" and this division enforces that.
+    # Diagnostic-only — d_g is computed and returned unchanged. We
+    # detach so no autograd traces the quartile sort, and flatten so a
+    # single torch.quantile call covers all (B, P_k, D) bits.
+    abs_d_T_cfg_flat = d_T_cfg.detach().reshape(-1).abs()
+    abs_d_neg_raw_flat = (d_neg_raw / float(tau)).detach().reshape(-1).abs()
+    n_bits_active = int(abs_d_T_cfg_flat.numel())
+    if n_bits_active == 0:
+        # Empty bit population (e.g. caller fed a zero-element scale
+        # tensor — unusual but possible if a future code path trims
+        # batches dynamically). Mirror the v1 helper's empty-mask
+        # short-circuit so the diagnostic stays consistent across paths.
+        median_abs_d_T_cfg = 0.0
+        p25_abs_d_T_cfg = 0.0
+        p75_abs_d_T_cfg = 0.0
+        median_abs_d_neg_raw = 0.0
+        p25_abs_d_neg_raw = 0.0
+        p75_abs_d_neg_raw = 0.0
+        mean_abs_d_T_cfg = 0.0
+        frac_d_T_cfg_gt_5 = 0.0
+        ratio_k = 0.0
+    else:
+        quartile_q = torch.tensor(
+            [0.25, 0.5, 0.75],
+            device=abs_d_T_cfg_flat.device,
+            dtype=abs_d_T_cfg_flat.dtype,
+        )
+        q_d_T_cfg = torch.quantile(abs_d_T_cfg_flat, quartile_q)
+        q_d_neg_raw = torch.quantile(abs_d_neg_raw_flat, quartile_q)
+        p25_abs_d_T_cfg = float(q_d_T_cfg[0].item())
+        median_abs_d_T_cfg = float(q_d_T_cfg[1].item())
+        p75_abs_d_T_cfg = float(q_d_T_cfg[2].item())
+        p25_abs_d_neg_raw = float(q_d_neg_raw[0].item())
+        median_abs_d_neg_raw = float(q_d_neg_raw[1].item())
+        p75_abs_d_neg_raw = float(q_d_neg_raw[2].item())
+        mean_abs_d_T_cfg = float(abs_d_T_cfg_flat.mean().item())
+        # frac_d_T_cfg_gt_5: fraction of bits where the post-τ logit
+        # magnitude exceeds the hard-logit threshold (plan §11.11.2).
+        # See _HARD_LOGIT_THRESHOLD for justification.
+        frac_d_T_cfg_gt_5 = float(
+            (abs_d_T_cfg_flat > _HARD_LOGIT_THRESHOLD).float().mean().item()
+        )
+        # ratio_k = median(|Δℓ_neg|) / median(|d_T_cfg|) — the
+        # dimensionless signal-sufficiency index (plan §11.11.2). The
+        # denominator floor prevents /0 when an unusual batch has
+        # identically zero d_T_cfg; in practice the post-τ prior is
+        # non-trivial so the floor is essentially never engaged.
+        ratio_k = float(median_abs_d_neg_raw / max(median_abs_d_T_cfg, 1e-12))
     # ``neg_direction_mode`` records which Δℓ_neg branch fired. The smoke
     # test asserts ``"full_prompt"`` for cat-3 DELETE examples (plan
     # §5.1.10(d) — verifying use_phrase_contrast=False alone is not enough,
@@ -970,6 +1244,17 @@ def apply_ep_ctarcfg(
         "mean_abs_d_neg_raw": mean_abs_d_neg_raw,
         "arcfg_neg_direction": arcfg_neg_direction,
         "arcfg_sign_inject_magnitude": float(arcfg_sign_inject_magnitude),
+        # §11.11 per-scale distribution diagnostics (diagnostic-only).
+        "mean_abs_d_T_cfg": mean_abs_d_T_cfg,
+        "median_abs_d_T_cfg": median_abs_d_T_cfg,
+        "p25_abs_d_T_cfg": p25_abs_d_T_cfg,
+        "p75_abs_d_T_cfg": p75_abs_d_T_cfg,
+        "median_abs_d_neg_raw": median_abs_d_neg_raw,
+        "p25_abs_d_neg_raw": p25_abs_d_neg_raw,
+        "p75_abs_d_neg_raw": p75_abs_d_neg_raw,
+        "frac_d_T_cfg_gt_5": frac_d_T_cfg_gt_5,
+        "ratio_k": ratio_k,
+        "n_bits_active": n_bits_active,
     }
     return d_g.to(target_dtype), diag
 
@@ -977,6 +1262,7 @@ def apply_ep_ctarcfg(
 __all__ = [
     "compute_arcfg_eta",
     "apply_arcfg_logits",
+    "compute_arcfg_v1_diagnostics",
     "build_arcfg_position_mask",
     "sample_block_taus",
     "restrict_taus_high_density",
