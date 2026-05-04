@@ -66,7 +66,7 @@ arcfg_position_threshold: 0.0  # Gate threshold above which a position counts as
 
 # GeoCFG-A2 (ep_ctarcfg) Component A: phrase-contrast Bernoulli AR-CFG with locked anchors.
 # Defaults are no-op (arcfg_mode: off) so existing baselines are unchanged.
-arcfg_mode: off  # off | source_negative_v1 | ct_arcfg | ep_ctarcfg
+arcfg_mode: "off"  # off | source_negative_v1 | ct_arcfg | ep_ctarcfg (quoted: YAML 1.1 parses bare "off" as bool False)
 arcfg_source_context_mode: same_prefix  # same_prefix | pass1_legacy_broken
 arcfg_negative_direction: phrase_with_fallback  # phrase_with_fallback | full_prompt_only
 arcfg_conflict_signal: bernoulli_kl  # bernoulli_kl | full_prompt_relu | edit_phrase_relu
