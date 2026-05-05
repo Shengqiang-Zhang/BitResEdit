@@ -834,5 +834,310 @@ def test_build_spatial_gate_nan_in_alpha_attn_does_not_propagate() -> None:
     assert gate[0, 1].item() == 0.5
 
 
+# --- §11.13 per-correction ablation tests -------------------------------------
+
+
+def test_raw_2vec_logodds_mode() -> None:
+    """§11.13 cell E / F: ``arcfg_logodds_mode = 'raw_2vec_l_inf'`` skips
+    the per-bit Bernoulli-KL trust region in favour of v1's L∞ clamp on
+    the log-odds delta. Round-trip a known logit pair through both
+    modes and assert:
+
+      * ``per_bit_bernoulli`` (default) computes ``Δℓ`` via the analytic
+        log-odds ``ℓ(b=1) − ℓ(b=0)`` plus the Bernoulli-KL projection;
+      * ``raw_2vec_l_inf`` computes the same ``Δℓ`` but skips the TR
+        projection — for an unprojected raw deviation that exceeds the
+        L∞ clamp, the output's ``|d_g − d_T_cfg|`` is bounded by the
+        clamp on every bit;
+      * The placeholder TR diag mirrors v1's lack of projection
+        (``mean_alpha=1.0``, ``frac_kl_clipped=0.0``,
+        ``frac_at_unit_alpha=1.0``);
+      * ``arcfg_logodds_mode`` is round-tripped into the diag dict.
+    """
+    d_T = torch.zeros(1, 4, 1)
+    d_null = torch.zeros_like(d_T)
+    d_S_edit = torch.zeros_like(d_T)
+    d_T_phrase = torch.zeros_like(d_T)
+    # Pick a Δℓ_neg = 10 so unprojected raw deviation = -50 ≫ clamp.
+    d_S_phrase = torch.full_like(d_T, 10.0)
+    eta = torch.full_like(d_T, 5.0)
+    # Choose kl_delta ≪ l_inf_clamp so the budget shapes differ
+    # observably: KL(σ(0)∥σ(d)) = 0.3 nats at |d| ≈ 1.1, so the
+    # Bernoulli-KL TR projects raw deviation -50 → ≈ -1.1, while
+    # raw_2vec_l_inf clamps it to -10 (the L∞ ceiling). If the two
+    # modes converged to the same value the ablation would be
+    # silent — see §11.13.0 motivation.
+    clamp = 10.0
+    kl_budget = 0.3
+    common_kwargs = dict(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=1.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=kl_budget,
+        l_inf_clamp=clamp,
+    )
+    d_g_bern, diag_bern = apply_ep_ctarcfg(
+        arcfg_logodds_mode="per_bit_bernoulli", **common_kwargs
+    )
+    d_g_raw, diag_raw = apply_ep_ctarcfg(
+        arcfg_logodds_mode="raw_2vec_l_inf", **common_kwargs
+    )
+    # Both modes must be sensitive to the negative direction (raw subtraction
+    # path is identical), so the analytic ``Δℓ_neg`` mean is the same.
+    assert math.isclose(
+        diag_bern["mean_abs_d_neg_raw"],
+        diag_raw["mean_abs_d_neg_raw"],
+        rel_tol=1e-6,
+    )
+    # raw_2vec_l_inf clamps the post-guidance log-odds delta against
+    # ``d_T_cfg`` (post-τ CFG-scaled target), not ``d_T``. Compute
+    # ``d_T_cfg`` explicitly from the same formula apply_ep_ctarcfg
+    # uses internally so the assertion is robust to non-trivial
+    # ``cfg_scale`` / ``tau`` (here both = 1.0 so it equals d_T,
+    # but pinning the reference makes the test refactor-safe).
+    d_T_cfg_expected = (d_T + (1.0 - 1.0) * (d_T - d_null)) / 1.0
+    deviation_raw = (d_g_raw - d_T_cfg_expected).abs().max().item()
+    assert deviation_raw <= clamp + 1e-5, (
+        f"raw_2vec_l_inf clamp did not fire: deviation {deviation_raw:.4f} > clamp {clamp}"
+    )
+    # Placeholder TR diag preserves schema parity with the per_bit_bernoulli path.
+    assert diag_raw["mean_alpha"] == 1.0
+    assert diag_raw["frac_kl_clipped"] == 0.0
+    assert diag_raw["frac_at_unit_alpha"] == 1.0
+    # arcfg_logodds_mode round-trips into the diag dict (visible to the
+    # report builder for §11.13.4 verdict labelling).
+    assert diag_bern["arcfg_logodds_mode"] == "per_bit_bernoulli"
+    assert diag_raw["arcfg_logodds_mode"] == "raw_2vec_l_inf"
+    # The two modes must produce *different* outputs in this regime
+    # because the Bernoulli-KL TR is tighter than the L∞ clamp at
+    # ``|Δℓ| ≈ 50`` — if they agree we've silently lost the ablation
+    # signal, which is a regression for §11.13.
+    assert not torch.allclose(d_g_bern, d_g_raw, atol=1e-3), (
+        "per_bit_bernoulli and raw_2vec_l_inf produced the same d_g — "
+        "the log-odds-mode ablation is not engaging."
+    )
+
+
+def test_apply_ep_ctarcfg_logodds_mode_invalid_raises() -> None:
+    """Unknown ``arcfg_logodds_mode`` is rejected at the helper layer so
+    a typo in a YAML override surfaces as a clear ValueError before any
+    forward pass touches the head."""
+    d_T = torch.zeros(1, 1, 1)
+    d_null = torch.zeros_like(d_T)
+    d_S_edit = torch.zeros_like(d_T)
+    d_T_phrase = torch.zeros_like(d_T)
+    d_S_phrase = torch.zeros_like(d_T)
+    eta = torch.zeros_like(d_T)
+    with pytest.raises(ValueError, match="arcfg_logodds_mode"):
+        apply_ep_ctarcfg(
+            d_T=d_T,
+            d_null=d_null,
+            d_S_edit=d_S_edit,
+            d_T_phrase=d_T_phrase,
+            d_S_phrase=d_S_phrase,
+            cfg_scale=1.0,
+            eta_kpb=eta,
+            tau=1.0,
+            use_phrase_contrast=True,
+            kl_delta=0.3,
+            l_inf_clamp=5.0,
+            arcfg_logodds_mode="banana",  # not in _VALID_ARCFG_LOGODDS_MODES
+        )
+
+
+def test_pass1_legacy_broken_uses_cache() -> None:
+    """§11.13 cell D / F: when ``arcfg_source_context_mode = 'pass1_legacy_broken'``,
+    the Pass-2 site at ``ResidualEdit/dcre.py`` swaps ``d_S_edit`` (same-
+    prefix log-odds at this scale) for the cache-derived log-odds
+    ``Δℓ_S = ℓ_S(cache)[1] − ℓ_S(cache)[0]`` *before* guidance math.
+
+    This test inlines the exact dcre.py wiring expression
+    (``cache_entry.src_logits.reshape(B, p_k, d_dim, 2) → to_logodds``)
+    so a refactor that changes the reshape order, the cache key, or
+    the dtype cast is caught at unit-test time rather than only by a
+    full cell-D run. We then verify both:
+
+      * the helper is sensitive to the swap — swapping ``d_S_edit``
+        between same-prefix and cache values changes ``d_g`` and
+        ``mean_abs_d_neg_raw`` (under the full-prompt fallback that
+        cell D actually exercises);
+      * the swap is also observable under the phrase-contrast path
+        (``use_phrase_contrast=True``): when the cell uses phrase
+        contrast and the ``d_S_edit`` slice still feeds into the
+        spatial gate / conflict mask, swapping it changes the
+        downstream ``conflict_mask`` and ``spatial_gate`` decisions
+        — though ``apply_ep_ctarcfg`` itself does NOT touch those
+        gates, so under phrase-contrast it is intentionally silent
+        on ``d_S_edit``. We assert that silence here so a future
+        refactor that quietly starts mixing ``d_S_edit`` into the
+        phrase path is flagged.
+    """
+    torch.manual_seed(0)
+    B, P_k, D = 1, 4, 3
+    # Replicate the dcre.py expression: cache_entry.src_logits is
+    # stored as [B, L*D, 2] (matching logits_gen.shape — see
+    # AREdit/infinity_editor.py:1826 cache_source_image), then dcre.py
+    # reshapes to [B, P_k, D, 2] and applies to_logodds.
+    cache_src_logits_flat = torch.randn(B, P_k * D, 2) * 1.5
+    cached_2c = cache_src_logits_flat.reshape(B, P_k, D, 2)
+    d_S_edit_cache = to_logodds(cached_2c)
+    # The same-prefix forward produces a different 2-vec at the same
+    # bit shape; both end up as [B, P_k, D] log-odds tensors.
+    same_prefix_2c = torch.randn(B, P_k, D, 2) * 1.5
+    d_S_edit_same = to_logodds(same_prefix_2c)
+    # Sanity: the two sources must differ — otherwise the swap is a
+    # no-op and the cell-D experiment would silently match cell A.
+    assert not torch.allclose(d_S_edit_same, d_S_edit_cache, atol=1e-3)
+    # Wiring sentinel: ``to_logodds(cached_2c)`` is exactly the slice
+    # the dcre.py path injects when ``pass1_legacy_broken`` is set.
+    # If the reshape order or dtype-cast changed, this assertion fails.
+    expected = cached_2c[..., 1] - cached_2c[..., 0]
+    assert torch.allclose(d_S_edit_cache, expected, atol=1e-7)
+    # Reshape invariant: dcre.py's reshape preserves bit ordering, so
+    # the flat-to-3D path produces the same per-bit log-odds as the
+    # 2D path.
+    flat_logodds = to_logodds(cache_src_logits_flat).reshape(B, P_k, D)
+    assert torch.allclose(d_S_edit_cache, flat_logodds, atol=1e-7)
+
+    d_T = torch.randn(B, P_k, D) * 2.0
+    d_null = torch.randn(B, P_k, D) * 2.0
+    d_T_phrase = torch.randn(B, P_k, D) * 1.5
+    d_S_phrase = torch.randn(B, P_k, D) * 1.5
+    eta = torch.full_like(d_T, 0.5)
+    full_prompt_kwargs = dict(
+        d_T=d_T,
+        d_null=d_null,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        # Full-prompt fallback path: ``Δℓ_neg_raw = d_S_edit − d_T``,
+        # so swapping ``d_S_edit`` propagates into the guidance math.
+        use_phrase_contrast=False,
+        kl_delta=10.0,
+        l_inf_clamp=5.0,
+    )
+    d_g_same, diag_same = apply_ep_ctarcfg(
+        d_S_edit=d_S_edit_same, **full_prompt_kwargs
+    )
+    d_g_cache, diag_cache = apply_ep_ctarcfg(
+        d_S_edit=d_S_edit_cache, **full_prompt_kwargs
+    )
+    # The guided log-odds must change under the full-prompt path.
+    assert not torch.allclose(d_g_same, d_g_cache, atol=1e-3), (
+        "Swapping d_S_edit had no effect on d_g under the full-prompt "
+        "fallback — pass1_legacy_broken would be a no-op in production."
+    )
+    assert not math.isclose(
+        diag_same["mean_abs_d_neg_raw"],
+        diag_cache["mean_abs_d_neg_raw"],
+        rel_tol=1e-3,
+    )
+
+    # Phrase-contrast path: apply_ep_ctarcfg uses
+    # ``Δℓ_neg_raw = d_S_phrase − d_T_phrase``, so ``d_S_edit`` is
+    # silently unused inside the helper. Under cell D in production,
+    # the swap STILL has effect because the dcre.py spatial-gate /
+    # conflict-mask code (called BEFORE apply_ep_ctarcfg) reads
+    # ``d_S_edit`` directly — but that flow is outside this helper.
+    # We assert the helper-level silence here so a refactor that
+    # quietly starts mixing ``d_S_edit`` into the phrase math fires
+    # this test (which would change the cell-D recovery score for
+    # cleaner-than-real reasons).
+    phrase_kwargs = dict(full_prompt_kwargs)
+    phrase_kwargs["use_phrase_contrast"] = True
+    d_g_phrase_same, _ = apply_ep_ctarcfg(
+        d_S_edit=d_S_edit_same, **phrase_kwargs
+    )
+    d_g_phrase_cache, _ = apply_ep_ctarcfg(
+        d_S_edit=d_S_edit_cache, **phrase_kwargs
+    )
+    assert torch.allclose(d_g_phrase_same, d_g_phrase_cache, atol=1e-6), (
+        "apply_ep_ctarcfg should be insensitive to d_S_edit under "
+        "phrase-contrast (it consumes only d_T_phrase / d_S_phrase). "
+        "If this test fails, a refactor has leaked d_S_edit into the "
+        "phrase path — fix or update the cell-D wiring."
+    )
+
+
+def test_ep_ctarcfg_pass1_branch_kv_invariant() -> None:
+    """§11.13 cell D / F regression sentinel: toggling
+    ``arcfg_source_context_mode`` MUST NOT change the batch branch count
+    consumed by ``apply_ep_ctarcfg``. The Pass-2 site keeps the 5-branch
+    same-prefix forward (``[ℓ_T, ℓ_∅, ℓ_S^edit, ℓ_{P_T}, ℓ_{P_S}]``) under
+    BOTH modes; only the *consumed* ``ℓ_S^edit`` slice flips when
+    ``pass1_legacy_broken`` is set.
+
+    This unit test cannot exercise the full dcre.py Pass-2 forward
+    without a model, so we verify the helper-layer signature instead:
+
+      * ``apply_ep_ctarcfg`` requires all five log-odds tensors
+        (``d_T``, ``d_null``, ``d_S_edit``, ``d_T_phrase``,
+        ``d_S_phrase``) regardless of ``arcfg_logodds_mode`` /
+        ``arcfg_neg_direction``;
+      * Calling the helper with the SAME shape under both
+        log-odds modes returns ``d_g`` of identical shape (so a
+        downstream ``logodds_to_two_class_logits`` reshape stays valid);
+      * The diag dict carries ``arcfg_logodds_mode`` so the report
+        builder can label the cell without re-reading the runner config.
+
+    Combined with ``test_pass1_legacy_broken_uses_cache`` (helper-layer
+    swap is observable) and the §11.13 driver's cell-A regression
+    sentinel (full-pipeline byte equivalence), this covers the §3.1
+    KV-cache invariant that motivates §11.13.
+    """
+    torch.manual_seed(7)
+    B, P_k, D = 2, 5, 4
+    d_T = torch.randn(B, P_k, D) * 2.0
+    d_null = torch.randn(B, P_k, D) * 2.0
+    d_S_edit = torch.randn(B, P_k, D) * 2.0
+    d_T_phrase = torch.randn(B, P_k, D) * 1.5
+    d_S_phrase = torch.randn(B, P_k, D) * 1.5
+    eta = torch.full_like(d_T, 0.5)
+    common_kwargs = dict(
+        d_T=d_T,
+        d_null=d_null,
+        d_S_edit=d_S_edit,
+        d_T_phrase=d_T_phrase,
+        d_S_phrase=d_S_phrase,
+        cfg_scale=3.0,
+        eta_kpb=eta,
+        tau=1.0,
+        use_phrase_contrast=True,
+        kl_delta=0.3,
+        l_inf_clamp=5.0,
+    )
+    d_g_bern, diag_bern = apply_ep_ctarcfg(
+        arcfg_logodds_mode="per_bit_bernoulli", **common_kwargs
+    )
+    d_g_raw, diag_raw = apply_ep_ctarcfg(
+        arcfg_logodds_mode="raw_2vec_l_inf", **common_kwargs
+    )
+    # Shape invariance: both modes return the same [B, P_k, D] tensor so
+    # the downstream ``logodds_to_two_class_logits`` reshape (which
+    # stacks zeros and d into a [B, P_k * D, 2] head shape) stays valid.
+    assert d_g_bern.shape == (B, P_k, D)
+    assert d_g_raw.shape == (B, P_k, D)
+    # Round-trip the helper diag through ``logodds_to_two_class_logits``
+    # to confirm the per-bit reshape is mode-independent (the dcre.py
+    # site relies on this so AR-head sampling shapes don't drift between
+    # cells).
+    head_bern = logodds_to_two_class_logits(d_g_bern)
+    head_raw = logodds_to_two_class_logits(d_g_raw)
+    assert head_bern.shape == (B, P_k * D, 2)
+    assert head_raw.shape == (B, P_k * D, 2)
+    # arcfg_logodds_mode round-trips into the diag dict (so the runner
+    # aggregator can label per-scale records by cell).
+    assert diag_bern["arcfg_logodds_mode"] == "per_bit_bernoulli"
+    assert diag_raw["arcfg_logodds_mode"] == "raw_2vec_l_inf"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

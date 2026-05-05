@@ -1022,6 +1022,16 @@ _HARD_LOGIT_THRESHOLD = 5.0
 _VALID_ARCFG_NEG_DIRECTIONS = ("phrase_contrast", "full_prompt", "sign_injected")
 
 
+# §11.13 per-correction ablation knob: which log-odds math path the AR-CFG
+# update follows. ``per_bit_bernoulli`` (default) is the GeoCFG-A2 v2
+# correction #2 — log-odds + closed-form Bernoulli-KL trust region.
+# ``raw_2vec_l_inf`` reverts correction #2: skip the per-bit Bernoulli-KL
+# projection and fall back to v1's L∞ clamp on ``|d_g − d_T_cfg|`` (the
+# log-odds analogue of v1's L∞ on ``ℓ_guided − ℓ_T``). Negative direction
+# (#3) is unchanged across modes — only the budget shape differs.
+_VALID_ARCFG_LOGODDS_MODES = ("per_bit_bernoulli", "raw_2vec_l_inf")
+
+
 def apply_ep_ctarcfg(
     *,
     d_T: torch.Tensor,
@@ -1040,6 +1050,7 @@ def apply_ep_ctarcfg(
     arcfg_neg_direction: str = "phrase_contrast",
     arcfg_sign_inject_magnitude: float = 2.0,
     arcfg_diagnostics_active: bool = False,
+    arcfg_logodds_mode: str = "per_bit_bernoulli",
 ) -> Tuple[torch.Tensor, dict]:
     """Phrase-Contrast Bernoulli AR-CFG with locked anchors and Bernoulli-KL TR.
 
@@ -1072,6 +1083,14 @@ def apply_ep_ctarcfg(
             ``arcfg_log_diagnostics == True`` in the runner config; required
             (asserted) when ``arcfg_neg_direction == "sign_injected"`` so
             the debug branch is never reachable in a production run.
+        arcfg_logodds_mode: §11.13 per-correction ablation knob — selects
+            the log-odds budget shape for the post-guidance projection.
+            ``"per_bit_bernoulli"`` (default) applies the closed-form
+            per-bit Bernoulli-KL trust region (correction #2 — production).
+            ``"raw_2vec_l_inf"`` skips the trust region in favour of v1's
+            L∞ clamp on ``|d_g − d_T_cfg|``; the placeholder TR diag
+            (mean_alpha=1.0, frac_kl_clipped=0.0, frac_at_unit_alpha=1.0)
+            keeps schema parity so the runner aggregator can consume both.
 
     Diagnostic-only fields added in plan §11.11 (per-scale |d_T_cfg| vs
     |Δℓ_neg| distribution diagnostic). These describe the post-τ
@@ -1113,6 +1132,11 @@ def apply_ep_ctarcfg(
         raise ValueError(
             "arcfg_sign_inject_magnitude must be positive, got "
             f"{arcfg_sign_inject_magnitude}"
+        )
+    if arcfg_logodds_mode not in _VALID_ARCFG_LOGODDS_MODES:
+        raise ValueError(
+            f"arcfg_logodds_mode must be one of {_VALID_ARCFG_LOGODDS_MODES}, "
+            f"got {arcfg_logodds_mode!r}"
         )
     target_dtype = d_T.dtype
     d_T_f = d_T.float()
@@ -1162,13 +1186,59 @@ def apply_ep_ctarcfg(
     # Apply post-τ guidance with the per-(p, b) η.
     eta_f = eta_kpb.float()
     d_raw = d_T_cfg - eta_f * (d_neg / float(tau))
-    d_g, tr_diag = project_logodds_bernkl_tr(
-        d_raw=d_raw,
-        d_ref=d_T_cfg,
-        kl_delta=kl_delta,
-        l_inf_clamp=l_inf_clamp,
-        n_newton_steps=n_newton_steps,
-    )
+    if arcfg_logodds_mode == "raw_2vec_l_inf":
+        # §11.13 cell E / F: revert correction #2. Skip the per-bit
+        # Bernoulli-KL trust region in favour of v1's L∞ clamp on the
+        # log-odds delta. Per-bit Bernoulli is gauge-invariant under
+        # additive constants on the 2-vec, so clipping ``|Δd|`` by
+        # ``l_inf_clamp`` is the log-odds image of v1's
+        # ``‖ℓ_guided − ℓ_T‖_∞ ≤ l_inf_clamp``. Caveat: v1 applies its
+        # clamp on PRE-τ logits and we apply ours on POST-τ log-odds
+        # here, so the budget is faithful to v1 only when τ = 1.0
+        # (the §11.2 permissive setup §11.13 inherits). For any future
+        # cell that sweeps τ, the clamp interpretation diverges and
+        # this branch would need an explicit τ-rescale.
+        #
+        # Trust-region diagnostic placeholders: ``mean_alpha=1.0`` and
+        # ``frac_kl_clipped=0.0`` are NOT semantically equivalent to
+        # the per_bit_bernoulli path's "no projection needed". They
+        # mean "the per-bit Bernoulli-KL trust region was bypassed
+        # entirely". The ``tr_mode`` field below disambiguates so any
+        # secondary analysis treating these scalars as TR engagement
+        # signals can short-circuit on raw_2vec_l_inf rows; the
+        # primary ``raw_2vec_clip_engaged`` field reports whether the
+        # L∞ clamp actually fired in this call.
+        if l_inf_clamp > 0:
+            delta_pre_clip = d_raw - d_T_cfg
+            delta_d = delta_pre_clip.clamp(
+                min=-float(l_inf_clamp), max=float(l_inf_clamp)
+            )
+            d_g = d_T_cfg + delta_d
+            raw_2vec_clip_engaged = float(
+                (delta_pre_clip.abs() > float(l_inf_clamp)).float().mean().item()
+            )
+        else:
+            d_g = d_raw
+            raw_2vec_clip_engaged = 0.0
+        tr_diag = {
+            "mean_alpha": 1.0,
+            "frac_kl_clipped": 0.0,
+            "frac_at_unit_alpha": 1.0,
+            "tr_mode": "raw_2vec_l_inf",
+            "raw_2vec_clip_engaged": raw_2vec_clip_engaged,
+        }
+    else:
+        d_g, tr_diag = project_logodds_bernkl_tr(
+            d_raw=d_raw,
+            d_ref=d_T_cfg,
+            kl_delta=kl_delta,
+            l_inf_clamp=l_inf_clamp,
+            n_newton_steps=n_newton_steps,
+        )
+        # Tag the per_bit_bernoulli path so downstream consumers can
+        # filter cells by TR mode without inferring from arcfg_logodds_mode.
+        tr_diag["tr_mode"] = "per_bit_bernoulli"
+        tr_diag["raw_2vec_clip_engaged"] = 0.0
     # Diagnostics: mechanism-active signals (plan §5.4).
     p_g = torch.sigmoid(d_g.float())
     p_T_cfg = torch.sigmoid(d_T_cfg.float())
@@ -1244,6 +1314,7 @@ def apply_ep_ctarcfg(
         "mean_abs_d_neg_raw": mean_abs_d_neg_raw,
         "arcfg_neg_direction": arcfg_neg_direction,
         "arcfg_sign_inject_magnitude": float(arcfg_sign_inject_magnitude),
+        "arcfg_logodds_mode": arcfg_logodds_mode,
         # §11.11 per-scale distribution diagnostics (diagnostic-only).
         "mean_abs_d_T_cfg": mean_abs_d_T_cfg,
         "median_abs_d_T_cfg": median_abs_d_T_cfg,

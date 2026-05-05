@@ -288,6 +288,7 @@ def create_editor(
             # GeoCFG-A2 (ep_ctarcfg) Component A
             arcfg_mode=dcre_cfg.get("arcfg_mode", "off"),
             arcfg_source_context_mode=dcre_cfg.get("arcfg_source_context_mode", "same_prefix"),
+            arcfg_logodds_mode=dcre_cfg.get("arcfg_logodds_mode", "per_bit_bernoulli"),
             arcfg_negative_direction=dcre_cfg.get("arcfg_negative_direction", "phrase_with_fallback"),
             arcfg_conflict_signal=dcre_cfg.get("arcfg_conflict_signal", "bernoulli_kl"),
             arcfg_spatial_gate=dcre_cfg.get("arcfg_spatial_gate", "divergence_only"),
