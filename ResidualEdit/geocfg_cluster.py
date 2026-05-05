@@ -908,7 +908,14 @@ def compute_positionwise_eta(
             ``anneal_schedule == "drift_proportional"``).
         anneal_schedule: One of ``linear_decay`` / ``linear_growth`` /
             ``drift_proportional``.
-        spatial_gate: ``[B, P_k]`` float gate from :func:`build_spatial_gate`.
+        spatial_gate: ``[B, P_k]`` float gate. Typically produced by
+            :func:`build_spatial_gate` (continuous edit-region gate
+            multiplied by JS-divergence indicator). The §11.16 cell-J
+            ``arcfg_spatial_gate_mode = "v1_binary"`` path supplies a
+            binary 0/1 ``(edit_gate > arcfg_position_threshold)`` gate
+            in the same ``[B, P_k]`` shape; ``compute_positionwise_eta``
+            does not distinguish between the two — both are broadcast
+            over the bit dim via the ``unsqueeze(-1)`` below.
         conflict_mask: ``[B, P_k, D]`` boolean mask from
             :func:`bernoulli_kl_conflict_mask`.
         operator_mult: Multiplier from the operator policy table (e.g.

@@ -89,6 +89,7 @@ arcfg_log_drift_k: true  # Log per-scale drift_k = ‖edit_summed_<k − src_sum
 arcfg_log_attn_entropy: true  # Log attention entropy ratio per scale
 arcfg_log_pass1_kl_drift: true  # Log KL(p_S^edit ∥ p_S^pass1_cache) per scale
 arcfg_strict_parser_fallback_threshold: 0.05  # Abort run if cat-0 parser fallback rate exceeds this
+arcfg_spatial_gate_mode: v2_js_continuous  # v2_js_continuous | v1_binary (§11.16 cell J — DEBUG-ONLY)
 
 # GeoCFG-Cluster Component B: MBT-Cluster cube-graph boundary transport (DCRE-only)
 mbt_cluster_enabled: false  # Toggle the per-bit cube-vertex flip schedule

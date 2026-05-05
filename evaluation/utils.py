@@ -318,6 +318,10 @@ def create_editor(
             arcfg_sign_inject_magnitude=dcre_cfg.get(
                 "arcfg_sign_inject_magnitude", 2.0
             ),
+            # §11.16 v1 → v2 code-archaeology knob (DEBUG-ONLY).
+            arcfg_spatial_gate_mode=dcre_cfg.get(
+                "arcfg_spatial_gate_mode", "v2_js_continuous"
+            ),
             # GeoCFG-Cluster Component B
             mbt_cluster_enabled=dcre_cfg.get("mbt_cluster_enabled", False),
             mbt_cluster_block_size=dcre_cfg.get("mbt_cluster_block_size", 4),
