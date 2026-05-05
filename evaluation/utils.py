@@ -326,6 +326,33 @@ def create_editor(
             arcfg_clamp_order=dcre_cfg.get(
                 "arcfg_clamp_order", "v2_post_tau_post_alpha"
             ),
+            # GeoCFG-A1 forward-ablation knobs (plan/improve_geocfg_a1.md).
+            # Each defaults to the byte-identical A1 baseline so omitting
+            # them from the YAML reproduces the pre-knob behaviour.
+            arcfg_v1_source_prefix_mode=dcre_cfg.get(
+                "arcfg_v1_source_prefix_mode", "pass1_cache"
+            ),
+            arcfg_v1_negative_anchor=dcre_cfg.get(
+                "arcfg_v1_negative_anchor", "unconditional"
+            ),
+            arcfg_v1_negative_phrase_mode=dcre_cfg.get(
+                "arcfg_v1_negative_phrase_mode", "full_prompt"
+            ),
+            arcfg_v1_logit_space=dcre_cfg.get(
+                "arcfg_v1_logit_space", "raw_2class_l_inf"
+            ),
+            arcfg_v1_spatial_gate_mode=dcre_cfg.get(
+                "arcfg_v1_spatial_gate_mode", "binary"
+            ),
+            arcfg_v1_conflict_mask_enabled=dcre_cfg.get(
+                "arcfg_v1_conflict_mask_enabled", False
+            ),
+            arcfg_v1_operator_eta_enabled=dcre_cfg.get(
+                "arcfg_v1_operator_eta_enabled", False
+            ),
+            arcfg_v1_force_5branch=dcre_cfg.get(
+                "arcfg_v1_force_5branch", False
+            ),
             # GeoCFG-Cluster Component B
             mbt_cluster_enabled=dcre_cfg.get("mbt_cluster_enabled", False),
             mbt_cluster_block_size=dcre_cfg.get("mbt_cluster_block_size", 4),
