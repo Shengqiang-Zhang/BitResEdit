@@ -1079,6 +1079,7 @@ def apply_ep_ctarcfg(
     arcfg_diagnostics_active: bool = False,
     arcfg_logodds_mode: str = "per_bit_bernoulli",
     arcfg_clamp_order: str = "v2_post_tau_post_alpha",
+    d_neg_raw_override: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, dict]:
     """Phrase-Contrast Bernoulli AR-CFG with locked anchors and Bernoulli-KL TR.
 
@@ -1128,6 +1129,19 @@ def apply_ep_ctarcfg(
             ``|d_raw − d_T_cfg| · τ`` first, then divide by τ to return
             to post-τ space, then α-project with the post-α L∞ clip
             suppressed (so the budget is applied exactly once).
+        d_neg_raw_override: P0b extension (added 2026-05-05; plan
+            ``plan/improve_geocfg_a1.md`` Task 1.5). When not ``None``,
+            the helper uses this tensor verbatim as ``d_neg_raw`` and
+            ignores the ``arcfg_neg_direction`` switch (and thus also
+            ``use_phrase_contrast``). This decouples the negative
+            direction from the CFG-amplification term ``d_T_cfg``, which
+            remains bound to ``d_null``. The v1 forward-ablation X3 cell
+            uses this to propagate the X1 anchor swap cleanly: v1
+            assembles ``d_neg_raw = d_S_log − d_anchor_log`` itself
+            (X1-aware) and feeds it in, leaving ``d_null`` permanently
+            bound to the unconditional logit. The default ``None``
+            preserves byte-identical behaviour for every pre-existing
+            caller.
 
     Diagnostic-only fields added in plan §11.11 (per-scale |d_T_cfg| vs
     |Δℓ_neg| distribution diagnostic). These describe the post-τ
@@ -1187,7 +1201,21 @@ def apply_ep_ctarcfg(
     # Post-τ unguided target log-odds.
     d_T_cfg = (d_T_f + (float(cfg_scale) - 1.0) * (d_T_f - d_null_f)) / float(tau)
     # Δℓ_neg_raw branch selection (plan §3.3 + §11.9.1).
-    if arcfg_neg_direction == "sign_injected":
+    # P0b — explicit override path (plan §Task 1.5). When provided, the
+    # caller has already computed the negative direction (e.g. v1
+    # forward-ablation X3 wiring with X1-aware anchor swap) and we use
+    # it verbatim, ignoring arcfg_neg_direction. d_null remains bound
+    # to its CFG-amplification role above.
+    if d_neg_raw_override is not None:
+        if d_neg_raw_override.shape != d_T.shape:
+            raise ValueError(
+                "d_neg_raw_override.shape "
+                f"{tuple(d_neg_raw_override.shape)} must match d_T.shape "
+                f"{tuple(d_T.shape)}"
+            )
+        d_neg_raw = d_neg_raw_override.float()
+        neg_direction_mode = "override"
+    elif arcfg_neg_direction == "sign_injected":
         # §11.9 cell C / C′: replace Δℓ_neg with a sign-only injection at
         # a pinned magnitude. Diagnostic-only path (asserted below); the
         # production path never reaches this branch.
