@@ -90,6 +90,7 @@ arcfg_log_attn_entropy: true  # Log attention entropy ratio per scale
 arcfg_log_pass1_kl_drift: true  # Log KL(p_S^edit ∥ p_S^pass1_cache) per scale
 arcfg_strict_parser_fallback_threshold: 0.05  # Abort run if cat-0 parser fallback rate exceeds this
 arcfg_spatial_gate_mode: v2_js_continuous  # v2_js_continuous | v1_binary (§11.16 cell J — DEBUG-ONLY)
+arcfg_clamp_order: v2_post_tau_post_alpha  # v2_post_tau_post_alpha | v1_pre_tau (§11.17 cell K — DEBUG-ONLY)
 
 # GeoCFG-Cluster Component B: MBT-Cluster cube-graph boundary transport (DCRE-only)
 mbt_cluster_enabled: false  # Toggle the per-bit cube-vertex flip schedule

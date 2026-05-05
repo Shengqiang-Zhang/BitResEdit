@@ -322,6 +322,10 @@ def create_editor(
             arcfg_spatial_gate_mode=dcre_cfg.get(
                 "arcfg_spatial_gate_mode", "v2_js_continuous"
             ),
+            # §11.16 / §11.17 cell-K clamp-ordering knob (DEBUG-ONLY).
+            arcfg_clamp_order=dcre_cfg.get(
+                "arcfg_clamp_order", "v2_post_tau_post_alpha"
+            ),
             # GeoCFG-Cluster Component B
             mbt_cluster_enabled=dcre_cfg.get("mbt_cluster_enabled", False),
             mbt_cluster_block_size=dcre_cfg.get("mbt_cluster_block_size", 4),

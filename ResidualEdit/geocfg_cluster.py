@@ -1039,6 +1039,26 @@ _VALID_ARCFG_NEG_DIRECTIONS = ("phrase_contrast", "full_prompt", "sign_injected"
 _VALID_ARCFG_LOGODDS_MODES = ("per_bit_bernoulli", "raw_2vec_l_inf")
 
 
+# §11.16 / §11.17 cell-K knob: where the L∞ clamp on the AR-CFG update
+# lands relative to the per-bit Bernoulli-KL α-projection AND the post-τ
+# divide. ``v2_post_tau_post_alpha`` (default) preserves the GeoCFG-A2
+# v2 production path — apply the α-projection first, then clip
+# ``|d_g − d_T_cfg|`` on the post-τ delta. ``v1_pre_tau`` mirrors v1's
+# ``apply_arcfg_logits`` clamp position: clip ``|d_raw − d_T_cfg| · τ``
+# (i.e. on the PRE-τ logit delta) BEFORE the α-projection, then divide
+# back by τ to return to the post-τ log-odds space the rest of
+# ``apply_ep_ctarcfg`` operates in. The α-projection still runs after
+# the pre-τ clip but with its post-α L∞ clip suppressed (set to 0) so
+# the budget is applied exactly once. At τ = 1.0 the two orderings
+# differ only when the α-projection engages (frac_kl_clipped > 0); at
+# τ ≠ 1.0 they additionally differ by the τ-rescale of the clamp
+# budget. The §11.2 permissive setup runs at τ = 1.0 with
+# frac_kl_clipped = 0, so cell K is expected to be byte-identical to
+# cell A in the §11.16 framework — that is itself the §11.17 verdict
+# the plan enumerates as a possible NULL outcome.
+_VALID_ARCFG_CLAMP_ORDERS = ("v2_post_tau_post_alpha", "v1_pre_tau")
+
+
 def apply_ep_ctarcfg(
     *,
     d_T: torch.Tensor,
@@ -1058,6 +1078,7 @@ def apply_ep_ctarcfg(
     arcfg_sign_inject_magnitude: float = 2.0,
     arcfg_diagnostics_active: bool = False,
     arcfg_logodds_mode: str = "per_bit_bernoulli",
+    arcfg_clamp_order: str = "v2_post_tau_post_alpha",
 ) -> Tuple[torch.Tensor, dict]:
     """Phrase-Contrast Bernoulli AR-CFG with locked anchors and Bernoulli-KL TR.
 
@@ -1098,6 +1119,15 @@ def apply_ep_ctarcfg(
             L∞ clamp on ``|d_g − d_T_cfg|``; the placeholder TR diag
             (mean_alpha=1.0, frac_kl_clipped=0.0, frac_at_unit_alpha=1.0)
             keeps schema parity so the runner aggregator can consume both.
+        arcfg_clamp_order: §11.16 / §11.17 cell-K ablation knob — selects
+            where the L∞ clamp lands relative to the α-projection and the
+            post-τ divide. ``"v2_post_tau_post_alpha"`` (default) preserves
+            the GeoCFG-A2 v2 production order: α-project, then clip the
+            post-τ delta. ``"v1_pre_tau"`` mirrors v1's
+            ``apply_arcfg_logits`` clamp position — clip the pre-τ delta
+            ``|d_raw − d_T_cfg| · τ`` first, then divide by τ to return
+            to post-τ space, then α-project with the post-α L∞ clip
+            suppressed (so the budget is applied exactly once).
 
     Diagnostic-only fields added in plan §11.11 (per-scale |d_T_cfg| vs
     |Δℓ_neg| distribution diagnostic). These describe the post-τ
@@ -1144,6 +1174,11 @@ def apply_ep_ctarcfg(
         raise ValueError(
             f"arcfg_logodds_mode must be one of {_VALID_ARCFG_LOGODDS_MODES}, "
             f"got {arcfg_logodds_mode!r}"
+        )
+    if arcfg_clamp_order not in _VALID_ARCFG_CLAMP_ORDERS:
+        raise ValueError(
+            f"arcfg_clamp_order must be one of {_VALID_ARCFG_CLAMP_ORDERS}, "
+            f"got {arcfg_clamp_order!r}"
         )
     target_dtype = d_T.dtype
     d_T_f = d_T.float()
@@ -1193,6 +1228,36 @@ def apply_ep_ctarcfg(
     # Apply post-τ guidance with the per-(p, b) η.
     eta_f = eta_kpb.float()
     d_raw = d_T_cfg - eta_f * (d_neg / float(tau))
+    # §11.16 / §11.17 cell-K — v1_pre_tau clamp ordering. v1's
+    # ``apply_arcfg_logits`` clamps ``|ℓ_guided − ℓ_T|_∞`` on the raw
+    # PRE-τ logit delta. ``d_raw`` and ``d_T_cfg`` here are POST-τ
+    # log-odds, so the faithful PRE-τ clamp on the un-divided delta is:
+    # multiply by τ → enter PRE-τ space, clip by ±l_inf_clamp, divide
+    # by τ → return to POST-τ. The α-projection then runs on this
+    # pre-clipped d_raw with its post-α L∞ safety net suppressed (set
+    # to 0) so the clamp budget fires exactly once. At τ = 1.0 the
+    # τ-rescale collapses to identity; the only operational difference
+    # vs ``v2_post_tau_post_alpha`` then is the clamp-vs-α-projection
+    # ordering (significant only when frac_kl_clipped > 0).
+    v1_pre_tau_clip_engaged = 0.0
+    if arcfg_clamp_order == "v1_pre_tau" and l_inf_clamp > 0:
+        delta_pre_tau = (d_raw - d_T_cfg) * float(tau)
+        delta_pre_tau_clipped = delta_pre_tau.clamp(
+            min=-float(l_inf_clamp), max=float(l_inf_clamp)
+        )
+        v1_pre_tau_clip_engaged = float(
+            (delta_pre_tau.abs() > float(l_inf_clamp)).float().mean().item()
+        )
+        d_raw = d_T_cfg + (delta_pre_tau_clipped / float(tau))
+    # When v1_pre_tau is active, the L∞ clamp has already been applied
+    # in PRE-τ space above; suppress the POST-α (or post-τ raw_2vec)
+    # safety-net clip to avoid double-clamping. ``effective_l_inf_clamp``
+    # is the clamp budget passed to the projection stage below. The
+    # caller's ``l_inf_clamp`` is already a Python ``float`` per the
+    # signature, so the assignment is a passthrough on the v2 branch.
+    effective_l_inf_clamp = (
+        0.0 if arcfg_clamp_order == "v1_pre_tau" else l_inf_clamp
+    )
     if arcfg_logodds_mode == "raw_2vec_l_inf":
         # §11.13 cell E / F: revert correction #2. Skip the per-bit
         # Bernoulli-KL trust region in favour of v1's L∞ clamp on the
@@ -1215,14 +1280,14 @@ def apply_ep_ctarcfg(
         # signals can short-circuit on raw_2vec_l_inf rows; the
         # primary ``raw_2vec_clip_engaged`` field reports whether the
         # L∞ clamp actually fired in this call.
-        if l_inf_clamp > 0:
+        if effective_l_inf_clamp > 0:
             delta_pre_clip = d_raw - d_T_cfg
             delta_d = delta_pre_clip.clamp(
-                min=-float(l_inf_clamp), max=float(l_inf_clamp)
+                min=-effective_l_inf_clamp, max=effective_l_inf_clamp
             )
             d_g = d_T_cfg + delta_d
             raw_2vec_clip_engaged = float(
-                (delta_pre_clip.abs() > float(l_inf_clamp)).float().mean().item()
+                (delta_pre_clip.abs() > effective_l_inf_clamp).float().mean().item()
             )
         else:
             d_g = d_raw
@@ -1239,7 +1304,7 @@ def apply_ep_ctarcfg(
             d_raw=d_raw,
             d_ref=d_T_cfg,
             kl_delta=kl_delta,
-            l_inf_clamp=l_inf_clamp,
+            l_inf_clamp=effective_l_inf_clamp,
             n_newton_steps=n_newton_steps,
         )
         # Tag the per_bit_bernoulli path so downstream consumers can
@@ -1322,6 +1387,8 @@ def apply_ep_ctarcfg(
         "arcfg_neg_direction": arcfg_neg_direction,
         "arcfg_sign_inject_magnitude": float(arcfg_sign_inject_magnitude),
         "arcfg_logodds_mode": arcfg_logodds_mode,
+        "arcfg_clamp_order": arcfg_clamp_order,
+        "v1_pre_tau_clip_engaged": v1_pre_tau_clip_engaged,
         # §11.11 per-scale distribution diagnostics (diagnostic-only).
         "mean_abs_d_T_cfg": mean_abs_d_T_cfg,
         "median_abs_d_T_cfg": median_abs_d_T_cfg,
