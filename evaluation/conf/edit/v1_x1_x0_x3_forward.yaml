@@ -98,4 +98,4 @@ mbt_density_top_frac: 1.0
 mbt_antithetic_pairing: false
 mbt_boundary_eps: 0.0
 
-use_gt_mask: false
+use_gt_mask: true  # default ON for ad-hoc GT-mask eval (deviates from sibling v1_x*_forward YAMLs).
