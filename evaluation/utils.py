@@ -369,6 +369,8 @@ def create_editor(
             mbt_density_top_frac=dcre_cfg.get("mbt_density_top_frac", 1.0),
             mbt_antithetic_pairing=dcre_cfg.get("mbt_antithetic_pairing", False),
             mbt_boundary_eps=dcre_cfg.get("mbt_boundary_eps", 0.0),
+            # Ablation knob: bypass ResEdit's per-scale gated residual.
+            disable_resedit=dcre_cfg.get("disable_resedit", False),
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR
