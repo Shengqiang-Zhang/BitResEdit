@@ -331,10 +331,19 @@ def build_arcfg_position_mask(
     bit_dim: int,
     threshold: float = 0.0,
 ) -> torch.Tensor:
-    """Convert a native-scale spatial gate into a per-bit logit mask.
+    """Convert a spatial gate into a per-bit logit mask.
 
     The mask is binary (1 inside the edit region, 0 outside) and is
     broadcastable to ``[B, L*D, 2]`` logit tensors used by the AR head.
+
+    The function is grid-agnostic: it just expands ``gate_native``'s
+    ``H * W`` spatial slots across ``bit_dim`` and threshold-binarises.
+    Callers under ``apply_spatial_patchify=0`` pass the model-token
+    grid (``[B, 1, scale_h, scale_w]``) directly; callers under
+    patchify=1 pass the vae-token grid (``[B, 1, 2*scale_h, 2*scale_w]``)
+    via ``DCRE._arcfg_edit_region_at_logit_grid`` so the resulting
+    ``[B, H*W*bit_dim, 1]`` mask aligns with the X3 reshape ``[B, P_k,
+    bit_dim, 2]`` where ``P_k = vae_spatial``.
     """
     if gate_native.dim() != 4 or gate_native.shape[1] != 1:
         raise ValueError(
