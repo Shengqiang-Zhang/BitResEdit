@@ -37,6 +37,15 @@ def load_models(cfg: DictConfig) -> Tuple[Any, Any, Any, Any]:
     logger.info("[Loading models...]")
     start_time = time.time()
 
+    # Resolve checkpoint_type from cfg.model with a torch fallback so
+    # legacy configs that predate the field still load the 2B single-file
+    # checkpoint exactly as before. ``OmegaConf.select`` is struct-mode
+    # safe; plain ``getattr`` on a struct DictConfig raises rather than
+    # returning the default.
+    from omegaconf import OmegaConf
+
+    checkpoint_type = OmegaConf.select(cfg.model, "checkpoint_type", default="torch")
+
     # Create args namespace for model loading
     model_args = argparse.Namespace(
         pn=cfg.runtime.pn,
@@ -57,7 +66,7 @@ def load_models(cfg: DictConfig) -> Tuple[Any, Any, Any, Any]:
         h_div_w_template=1.000,
         use_flex_attn=cfg.model.use_flex_attn,
         cache_dir=cfg.runtime.cache_dir,
-        checkpoint_type="torch",
+        checkpoint_type=checkpoint_type,
         seed=cfg.runtime.seed,
         bf16=1 if cfg.runtime.bf16 else 0,
         enable_model_cache=True,

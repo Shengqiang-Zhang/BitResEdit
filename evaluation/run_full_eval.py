@@ -353,6 +353,7 @@ def _build_hydra_cfg(
     edit_overrides: Optional[Dict[str, Any]] = None,
     runtime_seed: Optional[int] = None,
     edit_config: str = "default",
+    model_config: str = "default",
 ) -> Any:
     """Build an OmegaConf config that mirrors the Hydra YAML defaults.
 
@@ -366,13 +367,22 @@ def _build_hydra_cfg(
         edit_config: Name (without ``.yaml``) of the preset under
             ``evaluation/conf/edit/`` to load — e.g. ``"ep_ctarcfg"`` to
             select the GeoCFG-A2 preset. Defaults to ``"default"``.
+        model_config: Name (without ``.yaml``) of the preset under
+            ``evaluation/conf/model/`` to load — e.g. ``"infinity_8b"`` to
+            select the 8B model. Defaults to ``"default"`` (the 2B model).
     """
     from omegaconf import OmegaConf
 
     # Load the three default YAML files
     conf_dir = _SCRIPT_DIR / "conf"
     base = OmegaConf.load(conf_dir / "config.yaml")
-    model_cfg = OmegaConf.load(conf_dir / "model" / "default.yaml")
+    model_yaml = conf_dir / "model" / f"{model_config}.yaml"
+    if not model_yaml.is_file():
+        raise FileNotFoundError(
+            f"Model-config preset {model_config!r} not found: {model_yaml} "
+            f"does not exist. Place a YAML file there or use the default."
+        )
+    model_cfg = OmegaConf.load(model_yaml)
     edit_yaml = conf_dir / "edit" / f"{edit_config}.yaml"
     if not edit_yaml.is_file():
         raise FileNotFoundError(
@@ -412,6 +422,7 @@ def worker_inference(
     progress_counter=None,
     ready_counter=None,
     edit_config: str = "default",
+    model_config: str = "default",
 ) -> Tuple[int, int, int, float]:
     """Run editing on a single GPU for a chunk of items."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
@@ -424,6 +435,7 @@ def worker_inference(
         edit_overrides=edit_overrides,
         runtime_seed=runtime_seed,
         edit_config=edit_config,
+        model_config=model_config,
     )
 
     logger.info(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
@@ -780,6 +792,7 @@ def run_inference(
     worker_timeout_s: Optional[float] = None,
     runtime_seed: Optional[int] = None,
     edit_config: str = "default",
+    model_config: str = "default",
 ) -> None:
     """Dispatch inference across GPUs.
 
@@ -810,11 +823,11 @@ def run_inference(
         if chunk:
             # Positional tuple matches ``worker_inference`` signature:
             # (gpu_id, items, method, data_path_str, output_path_str,
-            #  worker_idx, total_workers, edit_overrides, runtime_seed,
-            #  progress_counter, ready_counter, edit_config).
+            #  worker_idx, total_workers, edit_overrides, runtime_seed).
             # ``progress_counter`` and ``ready_counter`` are appended by
-            # the multi-worker pool path; the single-worker path passes
-            # ``edit_config`` as a keyword to skip them.
+            # the multi-worker pool path; ``edit_config`` and
+            # ``model_config`` are always passed as keywords (both paths)
+            # so the tuple stays positional-only.
             worker_args.append(
                 (
                     gpu_id,
@@ -831,7 +844,11 @@ def run_inference(
 
     if len(worker_args) == 1:
         # Single worker: run directly (easier debugging).
-        worker_inference(*worker_args[0], edit_config=edit_config)
+        worker_inference(
+            *worker_args[0],
+            edit_config=edit_config,
+            model_config=model_config,
+        )
     else:
         # Log GPU distribution from actual launched workers
         from collections import Counter
@@ -853,7 +870,10 @@ def run_inference(
                     pool.apply_async(
                         worker_inference,
                         (*wa, counter, ready_counter),
-                        {"edit_config": edit_config},
+                        {
+                            "edit_config": edit_config,
+                            "model_config": model_config,
+                        },
                     )
                     for wa, counter in zip(worker_args, counters)
                 ]
@@ -1402,6 +1422,17 @@ def parse_args() -> argparse.Namespace:
             "default 'default' loads default.yaml (the existing behaviour)."
         ),
     )
+    parser.add_argument(
+        "--model-config",
+        type=str,
+        default="default",
+        help=(
+            "Name (without .yaml) of the model-config preset under "
+            "evaluation/conf/model/ to load. Use 'infinity_8b' to select "
+            "the 8B model (with the d56/f8/14 patchify VAE); default "
+            "'default' loads default.yaml (the existing 2B model)."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1442,6 +1473,7 @@ def run_single_method(
             worker_timeout_s=args.worker_timeout_s,
             runtime_seed=getattr(args, "runtime_seed", None),
             edit_config=getattr(args, "edit_config", "default"),
+            model_config=getattr(args, "model_config", "default"),
         )
     else:
         logger.info("\n[Inference] Skipped (--skip-inference)")

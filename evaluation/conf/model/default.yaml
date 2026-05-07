@@ -19,3 +19,8 @@ use_scale_schedule_embedding: 0
 sampling_per_bits: 1
 apply_spatial_patchify: 0
 use_flex_attn: 0
+
+# Checkpoint loader: 'torch' for single-file .pth (2B), 'torch_shard'
+# for multi-shard safetensors directories (8B). load_models reads this
+# at worker setup; older configs without the field default to 'torch'.
+checkpoint_type: torch
