@@ -17,8 +17,13 @@ Methods:
 - GBG: Gaussian-Blurred Gate Fusion (DCRE with spatial smoothing)
 - FDRI: Frequency-Domain Residual Injection (frequency-band-aware editing)
 - SFDE: Scale-Frequency Disentangled Editing (scale-frequency-aware strategies)
+- BitResEdit: self-contained, mask-only BitEdit + ResEdit method
+  (X0 + X1 + X3 source-negative AR-CFG + per-scale gated source-anchored
+  residual + GT-mask gate; the canonical full-method row of the BitResEdit
+  ablation table, formerly v1_x1_x0_x3_forward).
 """
 
+from .bitresedit import BitResEdit
 from .dcre import DCRE
 from .dcre_scope import DCREScope
 from .ecb import ECB
@@ -29,6 +34,7 @@ from .sfde import SFDE
 
 __all__ = [
     "ResidualEditor",
+    "BitResEdit",
     "DCRE",
     "DCREScope",
     "ECB",

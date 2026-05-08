@@ -372,6 +372,30 @@ def create_editor(
             # Ablation knob: bypass ResEdit's per-scale gated residual.
             disable_resedit=dcre_cfg.get("disable_resedit", False),
         )
+    elif method == "bitresedit":
+        # Self-contained, mask-only BitEdit + ResEdit editor — the
+        # canonical full-method row of the BitResEdit ablation table
+        # (formerly v1_x1_x0_x3_forward). Reads only the few knobs it
+        # actually consumes; defaults match evaluation/conf/edit/bitresedit.yaml.
+        from ResidualEdit.bitresedit import BitResEdit
+
+        edit = cfg.edit
+        return BitResEdit(
+            model=infinity,
+            vae=vae,
+            text_encoder=text_encoder,
+            text_tokenizer=text_tokenizer,
+            device=device,
+            dtype=dtype,
+            arcfg_eta=edit.get("arcfg_eta", 3.0),
+            arcfg_eta_anneal_schedule=edit.get("arcfg_eta_anneal_schedule", "linear_decay"),
+            arcfg_eta_clamp=edit.get("arcfg_eta_clamp", 7.0),
+            arcfg_kl_delta=edit.get("arcfg_kl_delta", 1.0),
+            arcfg_l_inf_clamp=edit.get("arcfg_l_inf_clamp", 7.0),
+            gt_mask_dilation_kernel=edit.get("gt_mask_dilation_kernel", 9),
+            gt_mask_blur_kernel=edit.get("gt_mask_blur_kernel", 5),
+            gt_mask_blur_sigma=edit.get("gt_mask_blur_sigma", 2.0),
+        )
     elif method == "isrr":
         from AREdit.isrr import ISRR
 
@@ -396,7 +420,7 @@ def create_editor(
         )
     else:
         raise ValueError(
-            f"Unknown editing method: {method}. Supported: aredit, avsi_robust, sfde, csas, dcre, dcre_scope, isrr, pmc_mpt"
+            f"Unknown editing method: {method}. Supported: aredit, avsi_robust, sfde, csas, dcre, dcre_scope, bitresedit, isrr, pmc_mpt"
         )
 
 
@@ -539,6 +563,28 @@ def call_edit_image(
             gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
             gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
             gt_mask_blur_sigma=edit_cfg.get("gt_mask_blur_sigma", None),
+        )
+    elif method == "bitresedit":
+        # BitResEdit is mask-only; refuse to call it without gt_mask so
+        # the failure mode is clear (instead of letting edit_image raise
+        # deep inside the AR loop).
+        if gt_mask is None:
+            raise ValueError(
+                "method='bitresedit' is mask-only — gt_mask is required."
+            )
+        return editor.edit_image(
+            image=image,
+            source_prompt=source_prompt,
+            target_prompt=target_prompt,
+            gt_mask=gt_mask,
+            cfg=edit_cfg.cfg,
+            tau=edit_cfg.tau,
+            top_k=edit_cfg.top_k,
+            top_p=edit_cfg.top_p,
+            negative_prompt=edit_cfg.get("negative_prompt", ""),
+            seed=cfg.runtime.seed,
+            scale_schedule=scale_schedule,
+            return_intermediates=return_intermediates,
         )
     elif method in ("sfde", "csas", "isrr", "pmc_mpt"):
         return editor.edit_image(

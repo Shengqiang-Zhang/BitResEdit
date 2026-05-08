@@ -1258,7 +1258,7 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
 # ===================================================================
 
 
-VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "dcre_scope", "isrr", "pmc_mpt"}
+VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "dcre_scope", "bitresedit", "isrr", "pmc_mpt"}
 
 
 def _completed_evaluation_artifacts(output_dir: Path) -> Dict[str, Path]:
