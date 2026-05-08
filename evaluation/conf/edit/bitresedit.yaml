@@ -1,7 +1,9 @@
-# v1_x1_x0_x3_forward: A1 + X1 (negative anchor = target) + X0
-# (source prefix mode = same_prefix_5branch) + X3 (logit space =
-# bernoulli_logodds_kl_tr). Three-axis stack for ad-hoc eval; not part
-# of the two-axis hp-tuning plan.
+# bitresedit (formerly v1_x1_x0_x3_forward): the canonical BitResEdit
+# method — A1 + X1 (negative anchor = target) + X0 (source prefix mode =
+# same_prefix_5branch) + X3 (logit space = bernoulli_logodds_kl_tr),
+# with ResEdit's per-scale gated source-anchored residual + GT-mask
+# composite enabled. This is the full BitEdit + ResEdit stack referenced
+# in the ablation table (chapters/ablation.tex tab:ablation:components).
 
 cfg: 3.0
 tau: 1.0
