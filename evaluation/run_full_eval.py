@@ -543,6 +543,10 @@ def worker_inference(
             gt_mask = None
             needs_gt_mask = (
                 method == "dcre_scope"
+                # BitResEdit is unconditionally mask-only — the editor
+                # raises if gt_mask is None, so we always decode the
+                # annotation mask regardless of the YAML use_gt_mask flag.
+                or method == "bitresedit"
                 or (
                     method
                     in (

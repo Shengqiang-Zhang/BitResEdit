@@ -38,10 +38,13 @@ import torch.nn.functional as F
 from AREdit.utils import sample_from_logits
 
 from .geocfg_cluster import (
+    DEFAULT_OPERATOR_ETA_MULT,
     apply_ep_ctarcfg,
+    bernoulli_kl_conflict_mask,
     build_arcfg_position_mask,
     compute_arcfg_eta,
     logodds_to_two_class_logits,
+    parse_edit_phrases,
     to_logodds,
 )
 from .residual_editor import ResidualEditor
@@ -98,9 +101,15 @@ class BitResEdit(ResidualEditor):
         arcfg_eta_clamp: float = 7.0,
         arcfg_kl_delta: float = 1.0,
         arcfg_l_inf_clamp: float = 7.0,
+        arcfg_conflict_kappa: float = 0.05,
+        arcfg_v1_operator_eta_enabled: bool = False,
+        arcfg_v1_conflict_mask_enabled: bool = False,
         gt_mask_dilation_kernel: int = 9,
         gt_mask_blur_kernel: int = 5,
         gt_mask_blur_sigma: float = 2.0,
+        apply_soft_mask: bool = False,
+        soft_mask_temperature: float = 10.0,
+        soft_mask_threshold: float = 0.5,
         device: str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ):
@@ -112,6 +121,27 @@ class BitResEdit(ResidualEditor):
                 back to vanilla logit-level CFG ``ℓ_∅ + s·(ℓ_T − ℓ_∅)``
                 for sampling, while the residual still uses the GT mask
                 — a useful sanity-check setting.
+            arcfg_conflict_kappa: KL threshold (nats) for the X4b
+                Bernoulli-KL conflict mask. Only consumed when
+                ``arcfg_v1_conflict_mask_enabled`` is True.
+            arcfg_v1_operator_eta_enabled: If True, scale η_k by the
+                per-operator multiplier from ``DEFAULT_OPERATOR_ETA_MULT``
+                (parsed from ``original_prompt_raw`` / ``editing_prompt_raw``
+                via :func:`parse_edit_phrases`). On ADD this zeroes η
+                entirely (the queued cat-2 / cat-3 regression fix).
+            arcfg_v1_conflict_mask_enabled: If True, multiply η at each
+                position-bit by ``1[KL(Bern(p_T) ∥ Bern(p_S)) > κ]`` so
+                only bits where source/target Bernoullis genuinely
+                disagree see AR-CFG (X4b).
+            apply_soft_mask: If True, run the post-blur GT-mask gate
+                through ``sigmoid(soft_mask_temperature · (m − soft_mask_threshold))``
+                before peak-normalization, giving steeper transitions
+                than the raw blurred mask. Default False keeps the
+                pre-extension behaviour.
+            soft_mask_temperature: Sigmoid steepness for ``apply_soft_mask``.
+                Must be > 0 when ``apply_soft_mask`` is True.
+            soft_mask_threshold: Sigmoid midpoint in ``[0, 1]`` for
+                ``apply_soft_mask``.
         """
         super().__init__(
             model=model,
@@ -134,6 +164,20 @@ class BitResEdit(ResidualEditor):
             raise ValueError(f"arcfg_kl_delta must be positive, got {arcfg_kl_delta}")
         if arcfg_l_inf_clamp < 0:
             raise ValueError(f"arcfg_l_inf_clamp must be non-negative, got {arcfg_l_inf_clamp}")
+        if arcfg_conflict_kappa < 0:
+            raise ValueError(
+                f"arcfg_conflict_kappa must be non-negative, got {arcfg_conflict_kappa}"
+            )
+        if not isinstance(arcfg_v1_operator_eta_enabled, bool):
+            raise ValueError(
+                "arcfg_v1_operator_eta_enabled must be bool, got "
+                f"{type(arcfg_v1_operator_eta_enabled).__name__}"
+            )
+        if not isinstance(arcfg_v1_conflict_mask_enabled, bool):
+            raise ValueError(
+                "arcfg_v1_conflict_mask_enabled must be bool, got "
+                f"{type(arcfg_v1_conflict_mask_enabled).__name__}"
+            )
         if gt_mask_dilation_kernel < 0:
             raise ValueError(
                 f"gt_mask_dilation_kernel must be non-negative, got {gt_mask_dilation_kernel}"
@@ -146,15 +190,33 @@ class BitResEdit(ResidualEditor):
             raise ValueError(
                 f"gt_mask_blur_sigma must be non-negative, got {gt_mask_blur_sigma}"
             )
+        if not isinstance(apply_soft_mask, bool):
+            raise ValueError(
+                f"apply_soft_mask must be bool, got {type(apply_soft_mask).__name__}"
+            )
+        if apply_soft_mask and soft_mask_temperature <= 0:
+            raise ValueError(
+                f"soft_mask_temperature must be > 0 when apply_soft_mask=True, got {soft_mask_temperature}"
+            )
+        if not (0.0 <= soft_mask_threshold <= 1.0):
+            raise ValueError(
+                f"soft_mask_threshold must be in [0, 1], got {soft_mask_threshold}"
+            )
 
         self.arcfg_eta = float(arcfg_eta)
         self.arcfg_eta_anneal_schedule = arcfg_eta_anneal_schedule
         self.arcfg_eta_clamp = float(arcfg_eta_clamp)
         self.arcfg_kl_delta = float(arcfg_kl_delta)
         self.arcfg_l_inf_clamp = float(arcfg_l_inf_clamp)
+        self.arcfg_conflict_kappa = float(arcfg_conflict_kappa)
+        self.arcfg_v1_operator_eta_enabled = bool(arcfg_v1_operator_eta_enabled)
+        self.arcfg_v1_conflict_mask_enabled = bool(arcfg_v1_conflict_mask_enabled)
         self.gt_mask_dilation_kernel = int(gt_mask_dilation_kernel)
         self.gt_mask_blur_kernel = int(gt_mask_blur_kernel)
         self.gt_mask_blur_sigma = float(gt_mask_blur_sigma)
+        self.apply_soft_mask = bool(apply_soft_mask)
+        self.soft_mask_temperature = float(soft_mask_temperature)
+        self.soft_mask_threshold = float(soft_mask_threshold)
 
     # ------------------------------------------------------------------
     # Mask helpers — inlined so the file is self-contained.
@@ -194,7 +256,8 @@ class BitResEdit(ResidualEditor):
 
         Pipeline: cast to ``[1, 1, h, w]`` float → max-pool dilate at
         the input resolution → bilinear upsample to ``(target_h,
-        target_w)`` → Gaussian blur → peak-normalize so the maximum is 1
+        target_w)`` → Gaussian blur → optional sigmoid sharpening
+        (``apply_soft_mask``) → peak-normalize so the maximum is 1
         without shifting the floor. Returns a ``[1, 1, target_h,
         target_w]`` tensor in ``[0, 1]``.
         """
@@ -203,6 +266,10 @@ class BitResEdit(ResidualEditor):
         m = self._dilate_mask(m, self.gt_mask_dilation_kernel)
         m = F.interpolate(m, size=(target_h, target_w), mode="bilinear", align_corners=False)
         m = self._gaussian_blur_mask(m, self.gt_mask_blur_kernel, self.gt_mask_blur_sigma)
+        if self.apply_soft_mask:
+            # Sigmoid sharpening: steepens transitions around `threshold` with
+            # slope `temperature`. Mirrors DCRE._build_sigmoid_attention_mask.
+            m = torch.sigmoid(self.soft_mask_temperature * (m - self.soft_mask_threshold))
         max_val = m.amax(dim=(-2, -1), keepdim=True).clamp(min=1e-6)
         return (m / max_val).clamp(0, 1)
 
@@ -241,6 +308,10 @@ class BitResEdit(ResidualEditor):
         seed: Optional[int] = None,
         scale_schedule: Optional[List[Tuple[int, int, int]]] = None,
         return_intermediates: bool = False,
+        original_prompt_raw: Optional[str] = None,
+        editing_prompt_raw: Optional[str] = None,
+        blended_word: Optional[str] = None,
+        editing_type_id: Optional[str] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, dict]]:
         """Run BitResEdit on a single ``[1, 3, H, W]`` image in ``[-1, 1]``.
 
@@ -267,7 +338,33 @@ class BitResEdit(ResidualEditor):
             return_intermediates: If ``True``, returns ``(edit_image,
                 intermediates_dict)``; intermediates contain per-scale
                 gate means and resolution metadata.
+            original_prompt_raw: Bracket-preserving source prompt. Only
+                consumed when ``arcfg_v1_operator_eta_enabled`` is True
+                (parser maps the bracket diff to an operator label).
+            editing_prompt_raw: Bracket-preserving target prompt — same
+                constraint.
+            blended_word: PIE-Bench blended-word hint forwarded to the
+                phrase parser when operator-η is enabled.
+            editing_type_id: PIE-Bench category id; recorded in the
+                intermediates dict for offline slicing and never read by
+                the AR loop.
         """
+        # X5 (P0d): resolve the per-operator η multiplier once before the
+        # AR loop. DIRTY parse → 1.0 (no behaviour change) so the unmasked
+        # path is unaffected by missing prompt-raw inputs.
+        operator_eta_mult = 1.0
+        operator_label = "UNKNOWN"
+        if self.arcfg_v1_operator_eta_enabled:
+            phrase_spec = parse_edit_phrases(
+                original_prompt_raw,
+                editing_prompt_raw,
+                blended_word=blended_word,
+            )
+            if phrase_spec.parser_status == "CLEAN":
+                operator_label = phrase_spec.operator
+                operator_eta_mult = float(
+                    DEFAULT_OPERATOR_ETA_MULT.get(operator_label, 1.0)
+                )
         if gt_mask is None:
             raise ValueError(
                 "BitResEdit is mask-only — gt_mask is required (use DCRE for the no-mask path)."
@@ -438,6 +535,10 @@ class BitResEdit(ResidualEditor):
                         num_scales=len(scale_schedule),
                         schedule=self.arcfg_eta_anneal_schedule,
                     )
+                    # X5 / P0d: per-operator scaling. ADD → 0 (queued cat-2
+                    # regression fix); STYLE → 0.3; ATTR → 0.5; DELETE /
+                    # REPLACE → 1.0 (no-op).
+                    eta_k = eta_k * operator_eta_mult
                 else:
                     eta_k = 0.0
 
@@ -474,6 +575,16 @@ class BitResEdit(ResidualEditor):
                     eta_kpb = torch.full_like(d_T, float(eta_k))
                     pm_kpb = position_mask.float().reshape(B, P_k, bit_dim)
                     eta_kpb = eta_kpb * pm_kpb
+                    # X4b: Bernoulli-KL conflict mask. Zero η at bits where
+                    # source/target Bernoullis already agree below κ nats,
+                    # so AR-CFG only fires on bits with real disagreement.
+                    if self.arcfg_v1_conflict_mask_enabled:
+                        conflict_kpb = bernoulli_kl_conflict_mask(
+                            d_T=d_T,
+                            d_S=d_S,
+                            kappa=self.arcfg_conflict_kappa,
+                        ).to(eta_kpb.dtype)
+                        eta_kpb = eta_kpb * conflict_kpb
 
                     d_g, _diag = apply_ep_ctarcfg(
                         d_T=d_T,
@@ -595,5 +706,8 @@ class BitResEdit(ResidualEditor):
 
         if return_intermediates:
             intermediates["gt_mask_gate"] = gt_mask_gate.detach().cpu()
+            intermediates["operator_label"] = operator_label
+            intermediates["operator_eta_mult"] = operator_eta_mult
+            intermediates["editing_type_id"] = editing_type_id
             return img, intermediates
         return img

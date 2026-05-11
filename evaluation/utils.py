@@ -380,6 +380,15 @@ def create_editor(
         from ResidualEdit.bitresedit import BitResEdit
 
         edit = cfg.edit
+        # composite_blur_* in bitresedit.yaml is the DCRE-style alias for
+        # gt_mask_blur_*; honour it when present so hp-search overrides via
+        # the public DCRE knob name still reach BitResEdit.
+        gt_blur_kernel = edit.get("gt_mask_blur_kernel", None)
+        if gt_blur_kernel is None:
+            gt_blur_kernel = edit.get("composite_blur_kernel", 5)
+        gt_blur_sigma = edit.get("gt_mask_blur_sigma", None)
+        if gt_blur_sigma is None:
+            gt_blur_sigma = edit.get("composite_blur_sigma", 2.0)
         return BitResEdit(
             model=infinity,
             vae=vae,
@@ -392,9 +401,19 @@ def create_editor(
             arcfg_eta_clamp=edit.get("arcfg_eta_clamp", 7.0),
             arcfg_kl_delta=edit.get("arcfg_kl_delta", 1.0),
             arcfg_l_inf_clamp=edit.get("arcfg_l_inf_clamp", 7.0),
+            arcfg_conflict_kappa=edit.get("arcfg_conflict_kappa", 0.05),
+            arcfg_v1_operator_eta_enabled=edit.get(
+                "arcfg_v1_operator_eta_enabled", False
+            ),
+            arcfg_v1_conflict_mask_enabled=edit.get(
+                "arcfg_v1_conflict_mask_enabled", False
+            ),
             gt_mask_dilation_kernel=edit.get("gt_mask_dilation_kernel", 9),
-            gt_mask_blur_kernel=edit.get("gt_mask_blur_kernel", 5),
-            gt_mask_blur_sigma=edit.get("gt_mask_blur_sigma", 2.0),
+            gt_mask_blur_kernel=gt_blur_kernel,
+            gt_mask_blur_sigma=gt_blur_sigma,
+            apply_soft_mask=edit.get("apply_soft_mask", False),
+            soft_mask_temperature=edit.get("soft_mask_temperature", 10.0),
+            soft_mask_threshold=edit.get("soft_mask_threshold", 0.5),
         )
     elif method == "isrr":
         from AREdit.isrr import ISRR
@@ -585,6 +604,12 @@ def call_edit_image(
             seed=cfg.runtime.seed,
             scale_schedule=scale_schedule,
             return_intermediates=return_intermediates,
+            # Bracket-preserving prompts feed parse_edit_phrases when
+            # arcfg_v1_operator_eta_enabled is True; harmless otherwise.
+            original_prompt_raw=original_prompt_raw,
+            editing_prompt_raw=editing_prompt_raw,
+            blended_word=blended_word,
+            editing_type_id=editing_type_id,
         )
     elif method in ("sfde", "csas", "isrr", "pmc_mpt"):
         return editor.edit_image(
