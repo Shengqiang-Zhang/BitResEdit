@@ -213,25 +213,21 @@ def display_scale_comparison(
     original_images: list,
     edited_images: list,
     scale_schedule: Optional[list] = None,
+    gate_masks: Optional[list] = None,
     save_path: Optional[str] = None,
     figsize_per_image: Tuple[int, int] = (4, 4),
 ) -> None:
-    """
-    Display original and edited images for each scale side by side.
+    """Display original, edited, and optionally gate-overlaid images per scale.
 
     Args:
         original_images: List of original image tensors at each scale.
-            Each tensor should be [3, H, W] or [1, 3, H, W] in range [0, 1].
         edited_images: List of edited image tensors at each scale.
-            Each tensor should be [3, H, W] or [1, 3, H, W] in range [0, 1].
         scale_schedule: Optional list of (t, h, w) tuples for scale labels.
-            If None, scales will be numbered 0, 1, 2, ...
-        save_path: If provided, save the figure to this path instead of displaying.
-            Supported formats: png, jpg, pdf, etc.
+        gate_masks: Optional list of gate tensors [1, 1, H, W] per scale.
+            When provided a third column shows the gate overlaid on the
+            edited image (red tint where gate > 0).
+        save_path: If provided, save the figure to this path.
         figsize_per_image: Size (width, height) for each image in inches.
-
-    Raises:
-        ValueError: If the number of original and edited images don't match.
     """
     from pathlib import Path
 
@@ -248,45 +244,65 @@ def display_scale_comparison(
         print("No images to display.")
         return
 
-    # Create figure with 2 columns (original, edited) and num_scales rows
-    fig_width = figsize_per_image[0] * 2
+    num_cols = 3 if gate_masks else 2
+    fig_width = figsize_per_image[0] * num_cols
     fig_height = figsize_per_image[1] * num_scales
-    fig, axes = plt.subplots(num_scales, 2, figsize=(fig_width, fig_height))
+    fig, axes = plt.subplots(num_scales, num_cols, figsize=(fig_width, fig_height))
 
-    # Handle case of single scale (axes won't be 2D)
     if num_scales == 1:
         axes = axes.reshape(1, -1)
 
     for scale_idx in range(num_scales):
-        # Get images for this scale
         orig_img = original_images[scale_idx]
         edit_img = edited_images[scale_idx]
-
-        # Convert tensors to numpy for plotting
         orig_np = _tensor_to_numpy(orig_img)
         edit_np = _tensor_to_numpy(edit_img)
 
-        # Get scale label
         if scale_schedule is not None and scale_idx < len(scale_schedule):
             t, h, w = scale_schedule[scale_idx]
             scale_label = f"Scale {scale_idx} ({h}x{w})"
         else:
             scale_label = f"Scale {scale_idx}"
 
-        # Plot original
         axes[scale_idx, 0].imshow(orig_np)
         axes[scale_idx, 0].set_title(f"{scale_label} - Original")
         axes[scale_idx, 0].axis("off")
 
-        # Plot edited
         axes[scale_idx, 1].imshow(edit_np)
         axes[scale_idx, 1].set_title(f"{scale_label} - Edited")
         axes[scale_idx, 1].axis("off")
 
+        if gate_masks and num_cols == 3:
+            gate = gate_masks[scale_idx] if scale_idx < len(gate_masks) else None
+            if gate is not None:
+                import torch.nn.functional as _F
+
+                g = gate.detach().float()
+                if g.dim() == 2:
+                    g = g.unsqueeze(0).unsqueeze(0)
+                elif g.dim() == 3:
+                    g = g.unsqueeze(0)
+                # Collapse to single channel if needed.
+                if g.shape[1] > 1:
+                    g = g.mean(dim=1, keepdim=True)
+                img_h, img_w = edit_np.shape[:2]
+                g = _F.interpolate(g, size=(img_h, img_w), mode="nearest")
+                gate_2d = g[0, 0].cpu().numpy()
+                # Overlay: darken non-gated regions, tint gated red.
+                overlay = edit_np.copy()
+                overlay *= 0.4 + 0.6 * gate_2d[..., None]
+                overlay[..., 0] = np.clip(overlay[..., 0] + 0.35 * gate_2d, 0, 1)
+                gate_mean = float(gate_2d.mean())
+            else:
+                overlay = edit_np.copy() * 0.4
+                gate_mean = 0.0
+            axes[scale_idx, 2].imshow(overlay)
+            axes[scale_idx, 2].set_title(f"{scale_label} - Gate (mean={gate_mean:.3f})")
+            axes[scale_idx, 2].axis("off")
+
     plt.tight_layout()
 
     if save_path is not None:
-        # Ensure parent directory exists
         output_path = Path(save_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         plt.savefig(output_path, dpi=150, bbox_inches="tight")
@@ -348,8 +364,9 @@ def display_scale_comparison_from_editor(
 
     if "final_indices" not in intermediates:
         raise ValueError(
-            "intermediates must contain 'final_indices'. "
-            "Make sure to call edit_image with return_intermediates=True."
+            "display_scale_comparison_from_editor requires 'final_indices' in "
+            "intermediates, which is only produced by token-reassembly-based editors "
+            "(not DCRE)."
         )
 
     # Get original images from source cache
@@ -365,6 +382,61 @@ def display_scale_comparison_from_editor(
         original_images=original_images,
         edited_images=edited_images,
         scale_schedule=editor.cache.scale_schedule,
+        save_path=save_path,
+        figsize_per_image=figsize_per_image,
+    )
+
+
+def display_scale_comparison_from_dcre_editor(
+    editor,
+    intermediates: dict,
+    save_path: Optional[str] = None,
+    figsize_per_image: Tuple[int, int] = (4, 4),
+) -> None:
+    """
+    Display per-scale source vs edited image comparison for a DCRE editor.
+
+    Unlike token-reassembly methods, DCRE edits in continuous VAE code space and
+    captures partial accumulated codes at each scale during editing. This function
+    uses those stored images directly from intermediates.
+
+    Args:
+        editor: DCRE editor instance with a populated cache (after calling edit_image).
+        intermediates: Dictionary returned by edit_image when return_intermediates=True.
+            Must contain 'src_images_per_scale' and 'edit_images_per_scale' keys,
+            which are only present when edit_image is called with return_intermediates=True.
+        save_path: If provided, save the figure to this path instead of displaying.
+        figsize_per_image: Size (width, height) for each image in inches.
+
+    Example:
+        edited_image, intermediates = dcre_editor.edit_image(
+            image=source_image,
+            source_prompt="a photo of a cat",
+            target_prompt="a photo of a dog",
+            return_intermediates=True,
+        )
+        display_scale_comparison_from_dcre_editor(dcre_editor, intermediates)
+    """
+    if "src_images_per_scale" not in intermediates:
+        raise ValueError(
+            "'src_images_per_scale' not found in intermediates. "
+            "Call edit_image with return_intermediates=True."
+        )
+    if "edit_images_per_scale" not in intermediates:
+        raise ValueError(
+            "'edit_images_per_scale' not found in intermediates. "
+            "Call edit_image with return_intermediates=True."
+        )
+
+    scale_schedule = getattr(editor, "scale_schedule", None) or (
+        editor.cache.scale_schedule if editor.cache is not None else None
+    )
+
+    display_scale_comparison(
+        original_images=intermediates["src_images_per_scale"],
+        edited_images=intermediates["edit_images_per_scale"],
+        scale_schedule=scale_schedule,
+        gate_masks=intermediates.get("gates"),
         save_path=save_path,
         figsize_per_image=figsize_per_image,
     )
@@ -418,8 +490,9 @@ def visualize_pre_reassemble_image(
 
     if "final_indices" not in intermediates or "generated_indices" not in intermediates:
         raise ValueError(
-            "intermediates must contain 'final_indices' and 'generated_indices'. "
-            "Make sure to call edit_image with return_intermediates=True."
+            "visualize_pre_reassemble_image requires 'final_indices' and "
+            "'generated_indices' in intermediates, which are only produced by "
+            "token-reassembly-based editors (not DCRE)."
         )
 
     scale_schedule = editor.cache.scale_schedule
@@ -539,8 +612,9 @@ def display_pre_reassemble_comparison(
 
     if "final_indices" not in intermediates or "generated_indices" not in intermediates:
         raise ValueError(
-            "intermediates must contain 'final_indices' and 'generated_indices'. "
-            "Make sure to call edit_image with return_intermediates=True."
+            "display_pre_reassemble_comparison requires 'final_indices' and "
+            "'generated_indices' in intermediates, which are only produced by "
+            "token-reassembly-based editors (not DCRE)."
         )
 
     scale_schedule = editor.cache.scale_schedule

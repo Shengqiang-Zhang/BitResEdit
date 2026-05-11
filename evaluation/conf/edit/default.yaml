@@ -20,3 +20,93 @@ mask_threshold: 0.5          # Threshold for edit mask
 min_mask_ratio: 0.01         # Minimum mask ratio
 freeze_background_until: null  # Scale index until which to freeze background (null = disabled)
 
+# DCRE-specific parameters
+gate_temperature: 5.0  # Sigmoid steepness for divergence-based gating
+gate_bias: 0.0  # Bias term for divergence-based gating logits
+residual_scale: 1.0  # Global multiplier on code-space residuals
+cross_attn_mask_quantile: 0.75  # Quantile used to binarize attention maps
+cross_attn_mask_max_resolution: 64  # Max resolution for cross-attn mask capture
+cross_attn_keep_components: 1  # Number of connected components to preserve
+cross_attn_mask_mode: per_scale  # none, per_scale, or composite
+cross_attn_constraint_method: quantile_lcc  # quantile_lcc/head_topk/layer_weighted/adaptive_hysteresis/token_saliency/scale_consistency
+cross_attn_head_topk: 4  # Number of strongest heads to keep for head_topk fusion
+cross_attn_layer_weight_power: 1.0  # Late-layer emphasis power for layer_weighted fusion
+cross_attn_hysteresis_high_quantile: 0.85  # High threshold quantile for adaptive_hysteresis
+cross_attn_hysteresis_low_quantile: 0.6  # Low threshold quantile for adaptive_hysteresis
+cross_attn_token_saliency_power: 1.0  # Exponent for token-saliency weighting in token_saliency mode
+cross_attn_scale_consistency_ema: 0.6  # EMA weight for coarse-to-fine prior in scale_consistency mode
+composite_blur_kernel: 5  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
+composite_blur_sigma: 2.0  # Used when cross_attn_mask_mode != none (composite and GT-mask blur defaults)
+soft_mask_temperature: 10.0  # Sigmoid steepness for soft attention masks
+soft_mask_threshold: 0.5  # Midpoint for soft attention-mask sharpening
+elastic_gating_alpha: 1.0  # Base alpha for attention-guided elastic gating
+elastic_gating_alpha_decay: false  # Linearly decay elastic-gating alpha by scale
+elastic_gating_max_resolution: 64  # Max resolution for elastic-gating attention capture
+elastic_gating_src_suppression_beta: 0.0  # Suppress source-attended regions in the elastic replacement mask
+elastic_gating_min_gate: 0.0  # Minimum elastic gate inside the replacement region at active scales
+elastic_gating_min_gate_coarse: 0.0  # Stronger minimum elastic gate for coarse active scales
+elastic_gating_coarse_cutoff: 2  # Last active scale index treated as coarse for minimum-gate enforcement
+elastic_gating_partial_freeze_scale: 0.0  # Optional early-scale elastic floor before gamma instead of a hard zero gate
+elastic_tgt_mask_method: sigmoid  # Method for target elastic mask: sigmoid/quantile_sigmoid/zscore_sigmoid/lcc_soft/entropy_weighted_sigmoid/power_sigmoid
+elastic_tgt_mask_blur_kernel: 0  # Optional blur kernel used by lcc_soft (0 => fallback to composite blur)
+elastic_tgt_mask_blur_sigma: 0.0  # Optional blur sigma used by lcc_soft (0 => fallback to composite blur)
+elastic_tgt_mask_power: 1.0  # Exponent for power_sigmoid mask shaping
+elastic_gate_aggregate_method: max  # Aggregate elastic gate across scales: max/mean/topk_mean/consensus
+elastic_gate_scale_topk: 0  # Number of scales for topk_mean (0 => half of scales)
+elastic_gate_consensus_threshold: 0.5  # Per-scale activation threshold for consensus aggregation
+elastic_gate_tgt_blend: 0.0  # Blend aggregate gate with target-attn aggregate (0..1)
+
+# GeoCFG-Cluster Component A: source-negative AR-CFG (DCRE-only)
+arcfg_eta: 0.0  # Negative-source coefficient η_0 (set > 0 to enable AR-CFG)
+arcfg_eta_anneal_schedule: linear_decay  # none | linear_decay | cosine_decay (v1) OR linear_decay | linear_growth | drift_proportional (ep_ctarcfg)
+arcfg_eta_clamp: 5.0  # L∞ clamp on the deviation of guided logits from target logits
+arcfg_neutral_prefix_source_forward: true  # Use Pass-1 cached source logits (clean source-prefix forward)
+arcfg_non_shared_tokens_only: true  # Restrict negative source term to gate-active positions
+arcfg_position_threshold: 0.0  # Gate threshold above which a position counts as "edit region"
+
+# GeoCFG-A2 (ep_ctarcfg) Component A: phrase-contrast Bernoulli AR-CFG with locked anchors.
+# Defaults are no-op (arcfg_mode: off) so existing baselines are unchanged.
+arcfg_mode: "off"  # off | source_negative_v1 | ct_arcfg | ep_ctarcfg (quoted: YAML 1.1 parses bare "off" as bool False)
+arcfg_source_context_mode: same_prefix  # same_prefix | pass1_legacy_broken (§11.13 cell D / F)
+arcfg_logodds_mode: per_bit_bernoulli  # per_bit_bernoulli | raw_2vec_l_inf (§11.13 cell E / F)
+arcfg_negative_direction: phrase_with_fallback  # phrase_with_fallback | full_prompt_only
+arcfg_conflict_signal: bernoulli_kl  # bernoulli_kl | full_prompt_relu | edit_phrase_relu
+arcfg_spatial_gate: divergence_only  # divergence_only | divergence_x_crossattn
+arcfg_operator_policy: prompt_diff_rules  # prompt_diff_rules | single_replace
+arcfg_eta0: 1.0  # Base coefficient η_0 for ep_ctarcfg (separate from v1 arcfg_eta)
+arcfg_conflict_kappa: 0.05  # nats / bit — Bernoulli-KL conflict mask threshold
+arcfg_div_kappa: 0.05  # nats — JS divergence threshold for spatial gate
+arcfg_div_aggregate: mean  # mean | max — aggregation over bits for divergence gate
+arcfg_margin: 0.0  # Magnitude gate on Δℓ_neg (zero ⇒ no gate)
+arcfg_kl_delta: 0.3  # nats / bit, post-τ — Bernoulli-KL trust-region budget
+arcfg_l_inf_clamp: 5.0  # Secondary L∞ safety net on Δℓ_g − Δℓ_T_cfg
+arcfg_marginal_entropy_match: false  # Ablation knob (default off — see plan §3.9)
+arcfg_use_attn: false  # Cross-attention spatial gate (gated by pre-flight entropy)
+arcfg_attn_entropy_max_ratio: 0.85  # Max attention entropy / log(N_k) for cross-attn gate
+arcfg_attn_min_tokens: 64  # Minimum image-token count for cross-attn gate
+arcfg_log_diagnostics: true  # Persist per-scale ep_ctarcfg diagnostics into intermediates
+arcfg_log_drift_k: true  # Log per-scale drift_k = ‖edit_summed_<k − src_summed_<k‖_1
+arcfg_log_attn_entropy: true  # Log attention entropy ratio per scale
+arcfg_log_pass1_kl_drift: true  # Log KL(p_S^edit ∥ p_S^pass1_cache) per scale
+arcfg_strict_parser_fallback_threshold: 0.05  # Abort run if cat-0 parser fallback rate exceeds this
+arcfg_spatial_gate_mode: v2_js_continuous  # v2_js_continuous | v1_binary (§11.16 cell J — DEBUG-ONLY)
+arcfg_clamp_order: v2_post_tau_post_alpha  # v2_post_tau_post_alpha | v1_pre_tau (§11.17 cell K — DEBUG-ONLY)
+
+# GeoCFG-Cluster Component B: MBT-Cluster cube-graph boundary transport (DCRE-only)
+mbt_cluster_enabled: false  # Toggle the per-bit cube-vertex flip schedule
+mbt_cluster_block_size: 4  # Spatial block size that shares per-bit flip times τ
+mbt_density_table_path: ""  # Path to the offline LFQ codeword density table (.pt). Empty => no restriction.
+mbt_density_top_frac: 1.0  # Keep top-frac high-density bits in (0, 1]; 1.0 disables the restriction
+mbt_antithetic_pairing: false  # Antithetic pairing within blocks for variance reduction
+mbt_boundary_eps: 0.0  # Width of the strict-source / strict-target band [0, 0.5)
+
+# DCREScope-only hyperparameters (source-conditioned SCOPE gating)
+scope_enabled: true  # Toggle SCOPE support computation / gating entirely
+scope_feature_blend: 0.5  # Blend between attention-based and feature-similarity supports
+scope_preserve_strength: 1.0  # Preservation push strength outside replace/insert supports
+scope_support_dilation_kernel: 9  # Dilation kernel for source-conditioned supports
+scope_grounding_enabled: true  # Use OWL-ViT grounding to refine source supports
+scope_grounding_model_name: google/owlvit-base-patch32  # HF id for the grounding model
+scope_grounding_threshold: 0.01  # Minimum grounding score to accept a box
+scope_grounding_blend: 0.65  # Blend weight between attention support and grounded box
+use_gt_mask: false  # When true, the editor uses the GT mask as the hard edit gate

@@ -1,0 +1,103 @@
+# bitresedit (formerly v1_x1_x0_x3_forward): the canonical BitResEdit
+# method — A1 + X1 (negative anchor = target) + X0 (source prefix mode =
+# same_prefix_5branch) + X3 (logit space = bernoulli_logodds_kl_tr),
+# with ResEdit's per-scale gated source-anchored residual + GT-mask
+# composite enabled. This is the full BitEdit + ResEdit stack referenced
+# in the ablation table (chapters/ablation.tex tab:ablation:components).
+
+cfg: 3.0
+tau: 1.0
+top_k: 900
+top_p: 0.97
+negative_prompt: ""
+
+# AREdit-specific parameters (kept for compatibility)
+gamma: 4
+threshold: 0.5
+mask_mode: tv
+reassemble_mode: bit
+
+# AVSIRobustEdit-specific parameters
+enable_mask_tracking: true
+enable_dma: true
+enable_kvh: true
+enable_head_selection: true
+mask_threshold: 0.5
+min_mask_ratio: 0.01
+freeze_background_until: null
+
+# DCRE-specific parameters (defaults from default.yaml).
+gate_temperature: 5.0
+gate_bias: 0.0
+residual_scale: 1.0
+cross_attn_mask_quantile: 0.75
+cross_attn_mask_max_resolution: 64
+cross_attn_keep_components: 1
+cross_attn_mask_mode: per_scale
+cross_attn_constraint_method: quantile_lcc
+cross_attn_head_topk: 4
+cross_attn_layer_weight_power: 1.0
+cross_attn_hysteresis_high_quantile: 0.85
+cross_attn_hysteresis_low_quantile: 0.6
+cross_attn_token_saliency_power: 1.0
+cross_attn_scale_consistency_ema: 0.6
+composite_blur_kernel: 5
+composite_blur_sigma: 2.0
+soft_mask_temperature: 10.0
+soft_mask_threshold: 0.5
+elastic_gating_alpha: 1.0
+elastic_gating_alpha_decay: false
+elastic_gating_max_resolution: 64
+elastic_gating_src_suppression_beta: 0.0
+elastic_gating_min_gate: 0.0
+elastic_gating_min_gate_coarse: 0.0
+elastic_gating_coarse_cutoff: 2
+elastic_gating_partial_freeze_scale: 0.0
+elastic_tgt_mask_method: sigmoid
+elastic_tgt_mask_blur_kernel: 0
+elastic_tgt_mask_blur_sigma: 0.0
+elastic_tgt_mask_power: 1.0
+elastic_gate_aggregate_method: max
+elastic_gate_scale_topk: 0
+elastic_gate_consensus_threshold: 0.5
+elastic_gate_tgt_blend: 0.0
+
+# GeoCFG-Cluster Component A: source-negative AR-CFG (active).
+arcfg_mode: source_negative_v1
+arcfg_eta: 1.0
+arcfg_eta_anneal_schedule: linear_decay
+arcfg_eta_clamp: 5.0
+arcfg_neutral_prefix_source_forward: true
+arcfg_non_shared_tokens_only: true
+arcfg_position_threshold: 0.0
+
+# P1a — explicitly pin the κ values that X4a / X4b consume so a future
+# YAML override (or a permissive §11.2-style stack) cannot silently
+# degenerate X4a (continuous_js → admit-all-bits) or alter X4b's
+# threshold. These match A2 production defaults from §11.2.
+arcfg_div_kappa: 0.05
+arcfg_div_aggregate: mean
+arcfg_conflict_kappa: 0.05
+arcfg_margin: 0.0
+arcfg_kl_delta: 0.3
+arcfg_l_inf_clamp: 5.0
+
+# Forward-ablation knobs — X0 + X1 + X3 ON, others at A1 default.
+arcfg_v1_source_prefix_mode: same_prefix_5branch    # X0 ON
+arcfg_v1_negative_anchor: target                    # X1 ON
+arcfg_v1_negative_phrase_mode: full_prompt
+arcfg_v1_logit_space: bernoulli_logodds_kl_tr       # X3 ON
+arcfg_v1_spatial_gate_mode: binary
+arcfg_v1_conflict_mask_enabled: false
+arcfg_v1_operator_eta_enabled: false
+arcfg_v1_force_5branch: false
+
+# Component B: MBT OFF for component-A isolation.
+mbt_cluster_enabled: false
+mbt_cluster_block_size: 4
+mbt_density_table_path: ""
+mbt_density_top_frac: 1.0
+mbt_antithetic_pairing: false
+mbt_boundary_eps: 0.0
+
+use_gt_mask: true  # default ON for ad-hoc GT-mask eval (deviates from sibling v1_x*_forward YAMLs).

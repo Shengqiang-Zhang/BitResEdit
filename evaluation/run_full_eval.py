@@ -27,6 +27,10 @@ Usage:
     python evaluation/run_full_eval.py --method aredit --gpus 7 \
         --output-dir test_outputs/aredit_gamma6 \
         --edit-override gamma=6 threshold=0.3
+
+    # Run on a single specific example by key
+    python evaluation/run_full_eval.py --method aredit --gpus 7 \
+        --output-dir test_outputs/aredit_eval --example-key 000000000010
 """
 
 from __future__ import annotations
@@ -34,22 +38,39 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import multiprocessing as mp
 import os
 import sys
 import time
-import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
-import matplotlib
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
-from tqdm import tqdm
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    ProgressColumn,
+    Task,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.table import Table
+from rich.text import Text
 
+# At the top of main(), before any work:
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(name)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Ensure project root is importable
 # ---------------------------------------------------------------------------
@@ -64,11 +85,162 @@ from evaluation.metrics_calculator import (
     calculate_metric,
     mask_decode,
 )
+from evaluation.utils import generate_html_report, save_comparison_figures
 
 # Only used inside worker processes (deferred import to avoid CUDA init in main)
 # from AREdit.utils import get_scale_schedule_from_resolution, load_image, save_image
 
-matplotlib.use("Agg")  # non-interactive backend
+
+# ---------------------------------------------------------------------------
+# Progress helpers (single-worker local bar / multi-worker shared counters)
+# ---------------------------------------------------------------------------
+
+
+class ImageSpeedColumn(ProgressColumn):
+    """Renders processing speed as 'X.XX s/img'."""
+
+    def render(self, task: Task) -> Text:
+        speed = task.finished_speed or task.speed
+        if speed is None or speed == 0:
+            return Text("-- s/img", style="progress.data.speed")
+        return Text(f"{1.0 / speed:.2f} s/img", style="progress.data.speed")
+
+
+class _ProgressTracker:
+    """Thin wrapper: local rich.Progress in single-worker mode, shared counter otherwise."""
+
+    def __init__(self, total: int, description: str, shared_counter=None):
+        self._shared = shared_counter
+        if shared_counter is None:
+            self._progress = Progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                ImageSpeedColumn(),
+                TimeElapsedColumn(),
+                TimeRemainingColumn(),
+                TextColumn("{task.fields[status]}"),
+            )
+            self._progress.start()
+            self._task = self._progress.add_task(description, total=total, status="")
+        else:
+            self._progress = None
+
+    def advance(self, status: str = ""):
+        if self._progress is not None:
+            self._progress.update(self._task, advance=1, status=status)
+        else:
+            self._shared.value += 1
+
+    def update_status(self, status: str):
+        if self._progress is not None:
+            self._progress.update(self._task, status=status)
+
+    def stop(self):
+        if self._progress is not None:
+            self._progress.stop()
+
+
+def _pending_worker_summaries(
+    async_results: list,
+    counters: list,
+    totals: List[int],
+    labels: List[str],
+) -> List[str]:
+    """Return concise per-worker progress strings for workers still running."""
+    pending: List[str] = []
+    for i, result in enumerate(async_results):
+        if result.ready():
+            continue
+        label = labels[i] if i < len(labels) else f"Worker {i + 1}"
+        total = totals[i] if i < len(totals) else 0
+        completed = counters[i].value if i < len(counters) else 0
+        pending.append(f"{label}={completed}/{total}")
+    return pending
+
+
+def _monitor_workers(
+    async_results: list,
+    counters: list,
+    totals: List[int],
+    labels: List[str],
+    ready_counter=None,
+    poll_interval: float = 0.5,
+    timeout_seconds: Optional[float] = None,
+    phase_label: str = "worker phase",
+) -> list:
+    """Display a unified rich Progress with one task per worker.
+
+    If *ready_counter* is provided, wait for all workers to signal readiness
+    (e.g. after model loading) before showing the progress bars so that model-
+    loading messages are not obscured.
+
+    If *timeout_seconds* is set, each waiting stage is bounded; if exceeded,
+    a TimeoutError is raised with the currently pending workers.
+    """
+
+    def _check_timeout(start_time: float, stage: str) -> None:
+        if timeout_seconds is None:
+            return
+        elapsed = time.monotonic() - start_time
+        if elapsed <= timeout_seconds:
+            return
+        pending = _pending_worker_summaries(async_results, counters, totals, labels)
+        pending_text = ", ".join(pending) if pending else "none"
+        raise TimeoutError(
+            f"[{phase_label}] Timeout after {elapsed:.1f}s while waiting for {stage}. Pending workers: {pending_text}"
+        )
+
+    num_workers = len(async_results)
+    if ready_counter is not None:
+        logger.info(f"[Progress] Waiting for {num_workers} workers to finish loading...")
+        ready_start = time.monotonic()
+        while ready_counter.value < num_workers:
+            # Check if any worker crashed during loading
+            if any(r.ready() for r in async_results):
+                for r in async_results:
+                    if r.ready():
+                        r.get()  # raises if worker failed
+            _check_timeout(ready_start, "workers to finish loading")
+            time.sleep(poll_interval)
+        logger.info(f"[Progress] All {num_workers} workers ready. Starting progress bars.")
+
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        ImageSpeedColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+    ) as progress:
+        tasks = [progress.add_task(label, total=total) for label, total in zip(labels, totals)]
+        progress_start = time.monotonic()
+        while not all(r.ready() for r in async_results):
+            for i, counter in enumerate(counters):
+                progress.update(tasks[i], completed=counter.value)
+            _check_timeout(progress_start, "workers to complete")
+            time.sleep(poll_interval)
+        # Final update
+        for i, counter in enumerate(counters):
+            progress.update(tasks[i], completed=counter.value)
+
+    if timeout_seconds is None:
+        return [r.get() for r in async_results]
+
+    collect_start = time.monotonic()
+    collected = []
+    for i, result in enumerate(async_results):
+        elapsed = time.monotonic() - collect_start
+        remaining = timeout_seconds - elapsed
+        if remaining <= 0:
+            pending = _pending_worker_summaries(async_results, counters, totals, labels)
+            pending_text = ", ".join(pending) if pending else "none"
+            raise TimeoutError(
+                f"[{phase_label}] Timeout while collecting worker results. Pending workers: {pending_text}"
+            )
+        collected.append(result.get(timeout=remaining))
+    return collected
+
 
 # ---------------------------------------------------------------------------
 # PIE-Bench metric names
@@ -91,6 +263,7 @@ BLUR_METRICS = [
     "cpbd",
 ]
 
+# Keep bg-preservation terms in the CSV even though artifact_score excludes them.
 ARTIFACT_COMPONENT_METRICS = [
     "niqe",
     "brisque",
@@ -129,7 +302,7 @@ def sample_examples(
         cached_keys: List[str] = saved["keys"]
         # Only keep keys that still exist in the annotation file
         valid_keys = [k for k in cached_keys if k in annotation_file]
-        print(f"[Sampling] Loaded {len(valid_keys)} cached keys from {cache_path}")
+        logger.info(f"[Sampling] Loaded {len(valid_keys)} cached keys from {cache_path}")
         return {k: annotation_file[k] for k in valid_keys}
 
     all_keys = list(annotation_file.keys())
@@ -147,9 +320,7 @@ def sample_examples(
         for i, cat in enumerate(cats):
             # Distribute remaining evenly across remaining categories
             per_cat = remaining // (len(cats) - i)
-            chosen = rng.choice(
-                by_cat[cat], size=min(per_cat, len(by_cat[cat])), replace=False
-            ).tolist()
+            chosen = rng.choice(by_cat[cat], size=min(per_cat, len(by_cat[cat])), replace=False).tolist()
             sampled_keys.extend(chosen)
             remaining -= len(chosen)
 
@@ -166,10 +337,7 @@ def sample_examples(
             f,
             indent=2,
         )
-    print(
-        f"[Sampling] Sampled {len(sampled_keys)} keys (seed={seed}), saved to"
-        f" {cache_path}"
-    )
+    logger.info(f"[Sampling] Sampled {len(sampled_keys)} keys (seed={seed}), saved to {cache_path}")
 
     return {k: annotation_file[k] for k in sampled_keys}
 
@@ -183,6 +351,9 @@ def _build_hydra_cfg(
     method: str,
     device: str = "cuda:0",
     edit_overrides: Optional[Dict[str, Any]] = None,
+    runtime_seed: Optional[int] = None,
+    edit_config: str = "default",
+    model_config: str = "default",
 ) -> Any:
     """Build an OmegaConf config that mirrors the Hydra YAML defaults.
 
@@ -192,21 +363,40 @@ def _build_hydra_cfg(
         edit_overrides: Optional dict of ``cfg.edit`` overrides.
             Values are raw strings; they are cast to match the existing
             config field type (or auto-cast for new keys).
+        runtime_seed: Optional override for ``cfg.runtime.seed`` (inference seed).
+        edit_config: Name (without ``.yaml``) of the preset under
+            ``evaluation/conf/edit/`` to load — e.g. ``"ep_ctarcfg"`` to
+            select the GeoCFG-A2 preset. Defaults to ``"default"``.
+        model_config: Name (without ``.yaml``) of the preset under
+            ``evaluation/conf/model/`` to load — e.g. ``"infinity_8b"`` to
+            select the 8B model. Defaults to ``"default"`` (the 2B model).
     """
     from omegaconf import OmegaConf
 
     # Load the three default YAML files
     conf_dir = _SCRIPT_DIR / "conf"
     base = OmegaConf.load(conf_dir / "config.yaml")
-    model_cfg = OmegaConf.load(conf_dir / "model" / "default.yaml")
-    edit_cfg = OmegaConf.load(conf_dir / "edit" / "default.yaml")
+    model_yaml = conf_dir / "model" / f"{model_config}.yaml"
+    if not model_yaml.is_file():
+        raise FileNotFoundError(
+            f"Model-config preset {model_config!r} not found: {model_yaml} "
+            f"does not exist. Place a YAML file there or use the default."
+        )
+    model_cfg = OmegaConf.load(model_yaml)
+    edit_yaml = conf_dir / "edit" / f"{edit_config}.yaml"
+    if not edit_yaml.is_file():
+        raise FileNotFoundError(
+            f"Edit-config preset {edit_config!r} not found: {edit_yaml} "
+            f"does not exist. Place a YAML file there or use the default."
+        )
+    edit_cfg = OmegaConf.load(edit_yaml)
     logging_cfg = OmegaConf.load(conf_dir / "logging" / "default.yaml")
 
-    cfg = OmegaConf.merge(
-        base, {"model": model_cfg, "edit": edit_cfg, "logging": logging_cfg}
-    )
+    cfg = OmegaConf.merge(base, {"model": model_cfg, "edit": edit_cfg, "logging": logging_cfg})
     cfg.method = method
     cfg.runtime.device = device
+    if runtime_seed is not None:
+        cfg.runtime.seed = int(runtime_seed)
     # Disable wandb entirely
     cfg.logging.mode = "disabled"
 
@@ -228,16 +418,28 @@ def worker_inference(
     worker_idx: int,
     total_workers: int,
     edit_overrides: Optional[Dict[str, Any]] = None,
+    runtime_seed: Optional[int] = None,
+    progress_counter=None,
+    ready_counter=None,
+    edit_config: str = "default",
+    model_config: str = "default",
 ) -> Tuple[int, int, int, float]:
     """Run editing on a single GPU for a chunk of items."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
     from omegaconf import OmegaConf
 
-    cfg = _build_hydra_cfg(method, device="cuda:0", edit_overrides=edit_overrides)
+    cfg = _build_hydra_cfg(
+        method,
+        device="cuda:0",
+        edit_overrides=edit_overrides,
+        runtime_seed=runtime_seed,
+        edit_config=edit_config,
+        model_config=model_config,
+    )
 
-    print(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
-    print(f"[Worker {worker_idx}/{total_workers}] Processing {len(items)} images")
+    logger.info(f"\n[Worker {worker_idx}/{total_workers}] Starting on GPU {gpu_id}")
+    logger.info(f"[Worker {worker_idx}/{total_workers}] Processing {len(items)} images")
 
     # Lazy imports to avoid CUDA init in main process
     from AREdit.utils import get_scale_schedule_from_resolution, load_image, save_image
@@ -245,57 +447,116 @@ def worker_inference(
 
     infinity, vae, text_encoder, text_tokenizer = load_models(cfg)
     editor = create_editor(method, infinity, vae, text_encoder, text_tokenizer, cfg)
+    logger.info(f"[Worker {worker_idx}/{total_workers}] Models loaded.")
+    if ready_counter is not None:
+        ready_counter.value += 1
 
     data_path = Path(data_path_str)
     output_path = Path(output_path_str)
+    save_scale_images = os.environ.get("RUN_FULL_EVAL_SKIP_COMPARISONS") != "1"
 
     processed = 0
     skipped = 0
     failed = 0
     total_time = 0.0
 
-    pbar = tqdm(
-        items, desc=f"[Worker {worker_idx}]", unit="img", position=worker_idx - 1
+    # GeoCFG-A2 (plan §4.6): reset the parser-fallback counters at the
+    # start of each worker so the strict-threshold check fires on this
+    # worker's slice in isolation, and only enforce it for the dcre
+    # editor that actually consumes the parser output. The
+    # ``last_checked_cat0_total`` sentinel keeps the periodic check
+    # one-shot per cadence — without it, the modulo-20 trigger would
+    # re-fire on every non-cat-0 item between cat-0 example 20 and 21
+    # (each call is a no-op return but the redundancy is wasteful).
+    arcfg_check_active = (
+        method == "dcre"
+        and getattr(editor, "arcfg_mode", "off") == "ep_ctarcfg"
+        and hasattr(editor, "check_arcfg_parser_fallback_threshold")
     )
-    for key, item in pbar:
+    if arcfg_check_active and hasattr(editor, "reset_arcfg_parser_fallback_stats"):
+        editor.reset_arcfg_parser_fallback_stats()
+    last_checked_cat0_total: int = -1
+
+    tracker = _ProgressTracker(
+        total=len(items),
+        description=f"[Worker {worker_idx}]",
+        shared_counter=progress_counter,
+    )
+    for key, item in items:
         image_path = item["image_path"]
-        original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
-        editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
+        # Keep both bracket-preserving raw strings (used by the GeoCFG-A2
+        # edit-phrase parser via arcfg_mode=ep_ctarcfg) and the
+        # bracket-stripped strings (used for text-encoder conditioning,
+        # where ``[`` / ``]`` are out-of-vocab garbage). Stripping the
+        # raw strings before the editor sees them was the v1 bug that
+        # silently disabled the parser (plan §4.6).
+        original_prompt_raw = item["original_prompt"]
+        editing_prompt_raw = item["editing_prompt"]
+        original_prompt = original_prompt_raw.replace("[", "").replace("]", "")
+        editing_prompt = editing_prompt_raw.replace("[", "").replace("]", "")
+        blended_word = item.get("blended_word")
+        # Normalise to a string so the cat-0 comparison in DCRE
+        # (``str(editing_type_id) == "0"``) works for any JSON-source
+        # type — int, str, or float (PIE-Bench may load as int). A
+        # non-numeric value is logged and treated as ``None`` rather
+        # than crashing the whole worker; the cat-0 comparison would
+        # then fail for that item which is the safer behaviour.
+        _eid_raw = item.get("editing_type_id")
+        if _eid_raw is None:
+            editing_type_id = None
+        else:
+            try:
+                editing_type_id = str(int(float(_eid_raw)))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "[Worker %d] Non-numeric editing_type_id %r for item %s; "
+                    "treating as None (cat-0 abort threshold will not count it).",
+                    worker_idx,
+                    _eid_raw,
+                    key,
+                )
+                editing_type_id = None
 
         output_image_path = output_path / image_path
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
 
         if output_image_path.exists():
-            pbar.set_postfix_str(f"skip {key}")
+            tracker.advance(status=f"skip {key}")
             skipped += 1
             continue
 
-        pbar.set_postfix_str(f"{key}")
+        tracker.update_status(f"{key}")
 
         try:
             src_image_path = data_path / "annotation_images" / image_path
-            image = load_image(
-                str(src_image_path), size=cfg.runtime.size, device=cfg.runtime.device
-            )
+            image = load_image(str(src_image_path), size=cfg.runtime.size, device=cfg.runtime.device)
 
             start_time = time.time()
 
             _, _, img_h, img_w = image.shape
-            scale_schedule = get_scale_schedule_from_resolution(
-                img_h, img_w, pn=cfg.runtime.pn
-            )
+            scale_schedule = get_scale_schedule_from_resolution(img_h, img_w, pn=cfg.runtime.pn)
             scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
 
-            # Load GT mask if mask data exists
+            # Load GT mask if mask data exists. DCREScope uses the mask for
+            # overlap statistics even when it does not apply it as the edit
+            # gate, so we decode it whenever the annotation provides one.
             gt_mask = None
-            if method in (
-                "aredit",
-                "sfde",
-                "csas",
-                "dcre",
-                "isrr",
-                "pmc_mpt",
-            ) and cfg.edit.get("use_gt_mask", False):
+            needs_gt_mask = (
+                method == "dcre_scope"
+                or (
+                    method
+                    in (
+                        "aredit",
+                        "sfde",
+                        "csas",
+                        "dcre",
+                        "isrr",
+                        "pmc_mpt",
+                    )
+                    and cfg.edit.get("use_gt_mask", False)
+                )
+            )
+            if needs_gt_mask:
                 mask_rle = item.get("mask")
                 if mask_rle is not None:
                     edit_mask = mask_decode(mask_rle, image_shape=(img_h, img_w))
@@ -311,6 +572,12 @@ def worker_inference(
                 scale_schedule=scale_schedule,
                 gt_mask=gt_mask,
                 return_intermediates=True,
+                # Bracket-preserving raw prompts + parser metadata for
+                # GeoCFG-A2. Other methods ignore these (back-compat).
+                original_prompt_raw=original_prompt_raw,
+                editing_prompt_raw=editing_prompt_raw,
+                blended_word=blended_word,
+                editing_type_id=editing_type_id,
             )
             if isinstance(result, tuple):
                 edited_image, intermediates = result
@@ -321,61 +588,155 @@ def worker_inference(
 
             save_image(edited_image, str(output_image_path))
             processed += 1
+            tracker.advance()
 
-            # Save per-scale reconstructed images
-            try:
-                from torchvision.utils import save_image as tv_save_image
+            # Persist the final replacement gate and GT mask for dcre_scope so
+            # downstream reports can render them as stand-alone PNGs.
+            if method == "dcre_scope" and intermediates is not None:
+                try:
+                    scope_dir = output_path / "scope_assets" / Path(image_path).parent / Path(image_path).stem
+                    scope_dir.mkdir(parents=True, exist_ok=True)
 
-                # Use the image_path stem as key dir (mirror dir structure)
-                scale_dir = (
-                    output_path
-                    / "scale_images"
-                    / Path(image_path).parent
-                    / Path(image_path).stem
-                )
-                scale_dir.mkdir(parents=True, exist_ok=True)
+                    gates = intermediates.get("gates", [])
+                    replace_masks = intermediates.get("scope_replace_masks_upsampled", [])
+                    final_gate_np = None
+                    # Prefer the SCOPE replace mask when available (captures the
+                    # semantics of the replacement region); fall back to the
+                    # composed final gate otherwise.
+                    for mask_list in (replace_masks, gates):
+                        for m in reversed(mask_list):
+                            if m is not None:
+                                arr = m.detach().float().cpu().numpy()
+                                arr = np.squeeze(arr)
+                                while arr.ndim > 2:
+                                    arr = arr[0]
+                                if arr.ndim == 1:
+                                    side = int(np.sqrt(arr.size))
+                                    if side * side == arr.size:
+                                        arr = arr.reshape(side, side)
+                                if arr.ndim == 2:
+                                    final_gate_np = np.clip(arr.astype(np.float32), 0.0, 1.0)
+                                    break
+                        if final_gate_np is not None:
+                            break
 
-                # Source per-scale images from cache
-                if hasattr(editor, "cache") and editor.cache is not None:
-                    _, src_scale_imgs = editor.reconstruct_from_source_cache(
-                        editor.cache
-                    )
-                    for si, simg in enumerate(src_scale_imgs):
-                        tv_save_image(simg, str(scale_dir / f"src_scale_{si}.png"))
+                    if final_gate_np is not None:
+                        gate_pil = Image.fromarray((final_gate_np * 255).astype(np.uint8), mode="L")
+                        gate_pil = gate_pil.resize((img_w, img_h), Image.BILINEAR)
+                        gate_pil.save(str(scope_dir / "final_replacement_gate.png"))
 
-                # Edited per-scale images from intermediates
-                if intermediates is not None and "final_indices" in intermediates:
-                    edit_scale_imgs = editor.check_edited_images(
-                        intermediates, scale_schedule
-                    )
-                    for si, eimg in enumerate(edit_scale_imgs):
-                        tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
+                    if gt_mask is not None:
+                        gt_np = gt_mask.detach().float().cpu().numpy()
+                        gt_np = np.squeeze(gt_np)
+                        if gt_np.ndim == 2:
+                            gt_pil = Image.fromarray((np.clip(gt_np, 0, 1) * 255).astype(np.uint8), mode="L")
+                            gt_pil = gt_pil.resize((img_w, img_h), Image.NEAREST)
+                            gt_pil.save(str(scope_dir / "gt_mask.png"))
+                except Exception as scope_err:
+                    logger.warning(f"Failed to save scope assets for {key}: {scope_err}")
 
-                # Save change ratios as JSON
-                if intermediates is not None and "change_ratios" in intermediates:
-                    ratios_path = scale_dir / "change_ratios.json"
-                    with open(ratios_path, "w") as f:
-                        json.dump(intermediates["change_ratios"], f)
+            # Save per-scale reconstructed images. We use ``if
+            # save_scale_images:`` rather than the prior
+            # ``if not save_scale_images: continue`` because that
+            # ``continue`` bypassed the GeoCFG-A2 parser-fallback
+            # check at the bottom of the for-loop whenever
+            # ``RUN_FULL_EVAL_SKIP_COMPARISONS=1`` (skip-scale-images
+            # mode), silently disabling the periodic abort.
+            if save_scale_images:
+                try:
+                    from torchvision.utils import save_image as tv_save_image
 
-                # Save scale info as JSON (resolution, method-specific metadata)
-                if intermediates is not None and "scale_info" in intermediates:
-                    info_path = scale_dir / "scale_info.json"
-                    with open(info_path, "w") as f:
-                        json.dump(intermediates["scale_info"], f)
+                    # Use the image_path stem as key dir (mirror dir structure)
+                    scale_dir = output_path / "scale_images" / Path(image_path).parent / Path(image_path).stem
+                    scale_dir.mkdir(parents=True, exist_ok=True)
 
-                # print(f"  Saved per-scale images to {scale_dir}")
-            except Exception as scale_err:
-                print(f"  WARNING: Failed to save per-scale images: {scale_err}")
+                    # Source per-scale images from cache
+                    if hasattr(editor, "cache") and editor.cache is not None:
+                        _, src_scale_imgs = editor.reconstruct_from_source_cache(editor.cache)
+                        for si, simg in enumerate(src_scale_imgs):
+                            tv_save_image(simg, str(scale_dir / f"src_scale_{si}.png"))
+
+                    # Edited per-scale images from intermediates.
+                    if intermediates is not None and "edit_images_per_scale" in intermediates:
+                        edit_scale_imgs = intermediates["edit_images_per_scale"]
+                        for si, eimg in enumerate(edit_scale_imgs):
+                            tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
+                    elif intermediates is not None and "final_indices" in intermediates:
+                        edit_scale_imgs = editor.check_edited_images(intermediates, scale_schedule)
+                        for si, eimg in enumerate(edit_scale_imgs):
+                            tv_save_image(eimg, str(scale_dir / f"edit_scale_{si}.png"))
+
+                    # Save change ratios as JSON
+                    if intermediates is not None and "change_ratios" in intermediates:
+                        ratios_path = scale_dir / "change_ratios.json"
+                        with open(ratios_path, "w") as f:
+                            json.dump(intermediates["change_ratios"], f)
+
+                    # Save scale info as JSON (resolution, method-specific metadata)
+                    if intermediates is not None and "scale_info" in intermediates:
+                        info_path = scale_dir / "scale_info.json"
+                        with open(info_path, "w") as f:
+                            json.dump(intermediates["scale_info"], f)
+                except Exception as scale_err:
+                    logger.warning(f"Failed to save per-scale images: {scale_err}")
 
             # print(f"  Saved to {output_image_path} ({edit_time:.2f}s)")
 
         except Exception as e:
-            print(f"  ERROR: {e}")
-            traceback.print_exc()
+            logger.exception(f"Failed to process {key}: {e}")
             failed += 1
+            tracker.advance()
             continue
 
-    print(
+        # GeoCFG-A2 (plan §4.6) periodic parser-fallback abort. Placed
+        # OUTSIDE the per-item try/except so a RuntimeError actually
+        # halts the worker instead of being swallowed and counted as a
+        # single failed item. The cadence is keyed on cat-0 stats and
+        # is one-shot per cadence (the ``last_checked_cat0_total``
+        # sentinel prevents re-firing on consecutive non-cat-0 items
+        # between cat-0 example 20 and 21).
+        if arcfg_check_active and hasattr(editor, "get_arcfg_parser_fallback_stats"):
+            stats = editor.get_arcfg_parser_fallback_stats()
+            cat0_total = int(stats["cat0_total"])
+            if (
+                cat0_total > 0
+                and cat0_total % 20 == 0
+                and cat0_total != last_checked_cat0_total
+            ):
+                last_checked_cat0_total = cat0_total
+                editor.check_arcfg_parser_fallback_threshold(min_edits=20)
+
+    tracker.stop()
+
+    # Final GeoCFG-A2 fallback check at end of worker (catches the
+    # case where the worker chunk is < 20 cat-0 examples and the
+    # in-loop check above never fires).
+    if arcfg_check_active:
+        try:
+            editor.check_arcfg_parser_fallback_threshold(min_edits=20)
+        except RuntimeError as exc:
+            logger.error(
+                "[Worker %d] GeoCFG-A2 parser-fallback threshold exceeded "
+                "at end of worker: %s",
+                worker_idx,
+                exc,
+            )
+            raise
+        if hasattr(editor, "get_arcfg_parser_fallback_stats"):
+            stats = editor.get_arcfg_parser_fallback_stats()
+            logger.info(
+                "[Worker %d] GeoCFG-A2 parser fallback: %d/%d cat-0 "
+                "(%.1f%%), %d/%d total (%.1f%%)",
+                worker_idx,
+                int(stats["cat0_fallback"]),
+                int(stats["cat0_total"]),
+                stats["cat0_rate"] * 100,
+                int(stats["fallback"]),
+                int(stats["total"]),
+                stats["rate"] * 100,
+            )
+
+    logger.info(
         f"\n[Worker {worker_idx}] Done: {processed} processed, {skipped} skipped, "
         f"{failed} failed, {total_time:.1f}s total"
     )
@@ -428,13 +789,18 @@ def run_inference(
     output_images_dir: Path,
     edit_overrides: Optional[Dict[str, Any]] = None,
     num_workers: Optional[int] = None,
+    worker_timeout_s: Optional[float] = None,
+    runtime_seed: Optional[int] = None,
+    edit_config: str = "default",
+    model_config: str = "default",
 ) -> None:
     """Dispatch inference across GPUs.
 
     When *num_workers* is given, that many worker processes are spawned
     and distributed across *gpu_ids* (higher-indexed GPUs get more
     workers when the split is uneven).  Default (None) spawns one worker
-    per GPU.
+    per GPU.  If *worker_timeout_s* is set, waiting for worker readiness /
+    completion is bounded and fails fast on timeout.
     """
     items_list = list(items.items())
 
@@ -455,6 +821,13 @@ def run_inference(
         end = (i + 1) * N // actual_workers
         chunk = items_list[start:end]
         if chunk:
+            # Positional tuple matches ``worker_inference`` signature:
+            # (gpu_id, items, method, data_path_str, output_path_str,
+            #  worker_idx, total_workers, edit_overrides, runtime_seed).
+            # ``progress_counter`` and ``ready_counter`` are appended by
+            # the multi-worker pool path; ``edit_config`` and
+            # ``model_config`` are always passed as keywords (both paths)
+            # so the tuple stays positional-only.
             worker_args.append(
                 (
                     gpu_id,
@@ -465,12 +838,17 @@ def run_inference(
                     i + 1,
                     actual_workers,
                     edit_overrides,
+                    runtime_seed,
                 )
             )
 
     if len(worker_args) == 1:
-        # Single worker: run directly (easier debugging)
-        worker_inference(*worker_args[0])
+        # Single worker: run directly (easier debugging).
+        worker_inference(
+            *worker_args[0],
+            edit_config=edit_config,
+            model_config=model_config,
+        )
     else:
         # Log GPU distribution from actual launched workers
         from collections import Counter
@@ -478,22 +856,51 @@ def run_inference(
         launched_gpus = [wa[0] for wa in worker_args]
         gpu_counts = Counter(launched_gpus)
         dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
-        print(
-            f"\n[Inference] Distributing {N} images across"
-            f" {len(worker_args)} workers ({dist_str})"
-        )
+        logger.info(f"\n[Inference] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
-        with ctx.Pool(processes=len(worker_args)) as pool:
-            results = pool.starmap(worker_inference, worker_args)
+        manager = ctx.Manager()
+        try:
+            counters = [manager.Value("i", 0) for _ in worker_args]
+            ready_counter = manager.Value("i", 0)
+            totals = [len(wa[1]) for wa in worker_args]
+            labels = [f"Worker {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
 
-        total_proc = sum(r[0] for r in results)
-        total_skip = sum(r[1] for r in results)
-        total_fail = sum(r[2] for r in results)
-        total_t = sum(r[3] for r in results)
-        print(
-            f"\n[Inference] Summary: {total_proc} processed, {total_skip} skipped, "
-            f"{total_fail} failed, {total_t:.1f}s total"
-        )
+            with ctx.Pool(processes=len(worker_args)) as pool:
+                async_results = [
+                    pool.apply_async(
+                        worker_inference,
+                        (*wa, counter, ready_counter),
+                        {
+                            "edit_config": edit_config,
+                            "model_config": model_config,
+                        },
+                    )
+                    for wa, counter in zip(worker_args, counters)
+                ]
+                try:
+                    results = _monitor_workers(
+                        async_results,
+                        counters,
+                        totals,
+                        labels,
+                        ready_counter=ready_counter,
+                        timeout_seconds=worker_timeout_s,
+                        phase_label="Inference",
+                    )
+                except TimeoutError as exc:
+                    logger.error(str(exc))
+                    pool.terminate()
+                    raise
+            total_proc = sum(r[0] for r in results)
+            total_skip = sum(r[1] for r in results)
+            total_fail = sum(r[2] for r in results)
+            total_t = sum(r[3] for r in results)
+            logger.info(
+                f"\n[Inference] Summary: {total_proc} processed, {total_skip} skipped, "
+                f"{total_fail} failed, {total_t:.1f}s total"
+            )
+        finally:
+            manager.shutdown()
 
 
 # ===================================================================
@@ -509,6 +916,8 @@ def worker_evaluate(
     image_size: int,
     worker_idx: int,
     total_workers: int,
+    progress_counter=None,
+    ready_counter=None,
 ) -> List[Dict[str, Any]]:
     """Evaluate a chunk of items on a single GPU.
 
@@ -522,28 +931,29 @@ def worker_evaluate(
     src_folder = data_path / "annotation_images"
 
     tag = f"[Eval W{worker_idx}/{total_workers}]"
-    print(f"\n{tag} Starting on GPU {gpu_id}, {len(items_chunk)} images")
+    logger.info(f"\n{tag} Starting on GPU {gpu_id}, {len(items_chunk)} images")
 
     metrics_calculator = MetricsCalculator(device)
 
     import pyiqa
 
-    print(f"{tag} Loading pyiqa models...")
+    logger.info(f"{tag} Loading pyiqa models...")
     iqa_niqe = pyiqa.create_metric("niqe", device=device)
     iqa_brisque = pyiqa.create_metric("brisque", device=device)
     iqa_musiq = pyiqa.create_metric("musiq", device=device)
     iqa_gmsd = pyiqa.create_metric("gmsd", device=device)
-    print(f"{tag} pyiqa models loaded.")
+    logger.info(f"{tag} pyiqa models loaded.")
+    if ready_counter is not None:
+        ready_counter.value += 1
 
     rows: List[Dict[str, Any]] = []
 
-    pbar = tqdm(
-        items_chunk,
-        desc=tag,
-        unit="img",
-        position=worker_idx - 1 if total_workers > 1 else 0,
+    tracker = _ProgressTracker(
+        total=len(items_chunk),
+        description=tag,
+        shared_counter=progress_counter,
     )
-    for key, item in pbar:
+    for key, item in items_chunk:
         image_path = item["image_path"]
         category = item["editing_type_id"]
         original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
@@ -553,10 +963,10 @@ def worker_evaluate(
         tgt_path = output_images_dir / image_path
 
         if not tgt_path.exists():
-            pbar.set_postfix_str(f"missing {key}")
+            tracker.advance(status=f"missing {key}")
             continue
 
-        pbar.set_postfix_str(f"{key} (cat {category})")
+        tracker.update_status(f"{key} (cat {category})")
 
         try:
             with Image.open(src_path) as src_img, Image.open(tgt_path) as tgt_img:
@@ -586,11 +996,7 @@ def worker_evaluate(
                     )
                     # calculate_metric may return ndarray; convert to scalar
                     if isinstance(value, np.ndarray):
-                        value = (
-                            float(value.item())
-                            if value.size == 1
-                            else float(value.mean())
-                        )
+                        value = float(value.item()) if value.size == 1 else float(value.mean())
                     row[metric_name] = value
 
                 # --- Blur metrics on *edited* image ---
@@ -602,20 +1008,8 @@ def worker_evaluate(
 
             # --- Artifact score component metrics ---
             # Convert images to tensors for pyiqa [B, C, H, W] in [0, 1]
-            tgt_tensor = (
-                torch.from_numpy(np.array(tgt_img))
-                .permute(2, 0, 1)
-                .unsqueeze(0)
-                .float()
-                / 255.0
-            ).to(device)
-            src_tensor = (
-                torch.from_numpy(np.array(src_img))
-                .permute(2, 0, 1)
-                .unsqueeze(0)
-                .float()
-                / 255.0
-            ).to(device)
+            tgt_tensor = (torch.from_numpy(np.array(tgt_img)).permute(2, 0, 1).unsqueeze(0).float() / 255.0).to(device)
+            src_tensor = (torch.from_numpy(np.array(src_img)).permute(2, 0, 1).unsqueeze(0).float() / 255.0).to(device)
 
             # No-reference metrics on edited image
             row["niqe"] = float(iqa_niqe(tgt_tensor).item())
@@ -627,9 +1021,7 @@ def worker_evaluate(
 
             # GMSD_bg: GMSD on background (unedited) region
             # Mask background pixels in both images (set edited region to match)
-            mask_tensor = (
-                torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float().to(device)
-            )
+            mask_tensor = torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float().to(device)
             # Expand mask to 3 channels
             mask_3ch_tensor = mask_tensor.expand_as(src_tensor)
             # Replace edited region with source pixels so GMSD only measures bg
@@ -638,13 +1030,15 @@ def worker_evaluate(
             row["gmsd_bg"] = float(iqa_gmsd(tgt_bg, src_bg).item())
 
             rows.append(row)
+            tracker.advance()
 
         except Exception as e:
-            print(f"  {tag} ERROR on {key}: {e}")
-            traceback.print_exc()
+            logger.exception(f"{tag} failed on {key}: {e}")
+            tracker.advance()
             continue
 
-    print(f"\n{tag} Computed metrics for {len(rows)}/{len(items_chunk)} images")
+    tracker.stop()
+    logger.info(f"\n{tag} Computed metrics for {len(rows)}/{len(items_chunk)} images")
     return rows
 
 
@@ -655,23 +1049,26 @@ def evaluate_all(
     gpu_ids: List[int],
     image_size: int = 512,
     num_workers: Optional[int] = None,
+    worker_timeout_s: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Compute PIE-Bench + blur + artifact metrics for every image.
 
     Dispatches evaluation across *gpu_ids* in parallel.  When *num_workers*
     is given, that many worker processes are spawned and distributed across
     *gpu_ids* (higher-indexed GPUs get more workers when the split is
-    uneven).  Default (None) spawns one worker per GPU.
+    uneven).  Default (None) spawns one worker per GPU.  If
+    *worker_timeout_s* is set, waiting for worker readiness / completion is
+    bounded and fails fast on timeout.
     """
-    print("\n" + "=" * 70)
-    print("Evaluating edited images...")
-    print("=" * 70)
+    logger.info("\n" + "=" * 70)
+    logger.info("Evaluating edited images...")
+    logger.info("=" * 70)
 
     if not gpu_ids:
         raise ValueError("gpu_ids must contain at least one GPU ID")
 
     if not items:
-        print("[Evaluation] No items to evaluate.")
+        logger.info("[Evaluation] No items to evaluate.")
         return []
 
     items_list = list(items.items())
@@ -714,271 +1111,48 @@ def evaluate_all(
         launched_gpus = [wa[0] for wa in worker_args]
         gpu_counts = Counter(launched_gpus)
         dist_str = ", ".join(f"GPU {g}: {gpu_counts[g]}w" for g in sorted(gpu_counts))
-        print(
-            f"\n[Evaluation] Distributing {N} images across"
-            f" {len(worker_args)} workers ({dist_str})"
-        )
+        logger.info(f"\n[Evaluation] Distributing {N} images across {len(worker_args)} workers ({dist_str})")
         ctx = mp.get_context("spawn")
-        with ctx.Pool(processes=len(worker_args)) as pool:
-            results = pool.starmap(worker_evaluate, worker_args)
-        rows = []
-        for r in results:
-            rows.extend(r)
+        manager = ctx.Manager()
+        try:
+            counters = [manager.Value("i", 0) for _ in worker_args]
+            ready_counter = manager.Value("i", 0)
+            totals = [len(wa[1]) for wa in worker_args]
+            labels = [f"Eval {wa[5]}/{wa[6]} (GPU {wa[0]})" for wa in worker_args]
 
-    print(f"\n[Evaluation] Computed metrics for {len(rows)}/{len(items)} images")
+            with ctx.Pool(processes=len(worker_args)) as pool:
+                async_results = [
+                    pool.apply_async(worker_evaluate, (*wa, counter, ready_counter))
+                    for wa, counter in zip(worker_args, counters)
+                ]
+                try:
+                    results = _monitor_workers(
+                        async_results,
+                        counters,
+                        totals,
+                        labels,
+                        ready_counter=ready_counter,
+                        timeout_seconds=worker_timeout_s,
+                        phase_label="Evaluation",
+                    )
+                except TimeoutError as exc:
+                    logger.error(str(exc))
+                    pool.terminate()
+                    raise
+            rows = []
+            for r in results:
+                rows.extend(r)
+        finally:
+            manager.shutdown()
+
+    logger.info(f"\n[Evaluation] Computed metrics for {len(rows)}/{len(items)} images")
 
     # --- Compute aggregate artifact score across all rows ---
     if rows:
-        print("[Evaluation] Computing aggregate artifact scores...")
+        logger.info("[Evaluation] Computing aggregate artifact scores...")
         rows = add_artifact_score_to_rows(rows, include_components=False)
 
     return rows
-
-
-# ===================================================================
-# Comparison figures
-# ===================================================================
-
-
-def create_comparison_figure(
-    src_scale_images: List[Image.Image],
-    edit_scale_images: List[Image.Image],
-    key: str,
-    source_prompt: str,
-    target_prompt: str,
-    save_path: Path,
-    change_ratios: Optional[List[float]] = None,
-    row_metrics: Optional[Dict[str, Any]] = None,
-    scale_info: Optional[List[dict]] = None,
-) -> None:
-    """Create and save a scale-by-scale comparison figure.
-
-    Layout: N rows (one per scale) × 2 columns (original | edited).
-    Source images are reconstructed from cache at each scale.
-    Edited images are reconstructed from intermediates at each scale.
-    """
-    n_scales = len(src_scale_images)
-    fig, axes = plt.subplots(n_scales, 2, figsize=(8, 3.5 * n_scales))
-
-    # Handle single-scale edge case
-    if n_scales == 1:
-        axes = axes.reshape(1, 2)
-
-    for row in range(n_scales):
-        src_img = src_scale_images[row]
-        edit_img = edit_scale_images[row]
-        # Use actual pixel dimensions from the PIL image
-        sw, sh = src_img.size  # PIL returns (width, height)
-
-        # Build resolution string from scale_info if available, else from image
-        if scale_info is not None and row < len(scale_info):
-            res_str = scale_info[row].get("resolution", f"{sh}×{sw}")
-        else:
-            res_str = f"{sh}×{sw}"
-
-        axes[row, 0].imshow(src_img)
-        axes[row, 0].set_title(f"Original — Scale {row} ({res_str})", fontsize=9)
-        axes[row, 0].axis("off")
-
-        # Build edited title with change ratio and method-specific info
-        edit_title = f"Edited — Scale {row} ({res_str})"
-        if change_ratios is not None and row < len(change_ratios):
-            edit_title += f", Δ={change_ratios[row] * 100:.1f}%"
-
-        # Append method-specific extras from scale_info
-        if scale_info is not None and row < len(scale_info):
-            info = scale_info[row]
-            extras = []
-            if "band" in info:
-                extras.append(f"band={info['band']}")
-            if "gate_mean" in info:
-                extras.append(f"gate={info['gate_mean'] * 100:.1f}%")
-            if "tag" in info:
-                extras.append(info["tag"])
-            if "consensus_edit_ratio" in info:
-                extras.append(f"consensus Δ={info['consensus_edit_ratio'] * 100:.1f}%")
-            if "avg_consensus" in info:
-                extras.append(f"avg_cons={info['avg_consensus']:.3f}")
-            if extras:
-                edit_title += f" [{', '.join(extras)}]"
-
-        axes[row, 1].imshow(edit_img)
-        axes[row, 1].set_title(edit_title, fontsize=9)
-        axes[row, 1].axis("off")
-
-    # Title — wrap long prompts so they are fully visible
-    import textwrap
-
-    wrap_width = 100  # characters per line for prompt wrapping
-    src_wrapped = textwrap.fill(f"Src: {source_prompt}", width=wrap_width)
-    tgt_wrapped = textwrap.fill(f"Tgt: {target_prompt}", width=wrap_width)
-
-    title_lines = [f"Key: {key}", src_wrapped, tgt_wrapped]
-
-    if row_metrics:
-        # Short display names so the metrics line fits in one row
-        short_names = {
-            "clip_similarity_target_image": "CLIP_tgt",
-            "clip_similarity_target_image_edit_part": "CLIP_tgt_edit",
-            "artifact_score": "artifact",
-        }
-        metric_strs = []
-        for m in [
-            "clip_similarity_target_image",
-            "clip_similarity_target_image_edit_part",
-            "artifact_score",
-        ]:
-            v = row_metrics.get(m)
-            if v is not None and v != "nan":
-                label = short_names.get(m, m)
-                metric_strs.append(f"{label}: {float(v):.4f}")
-        if metric_strs:
-            title_lines.append(" | ".join(metric_strs))
-
-    title_text = "\n".join(title_lines)
-    n_title_lines = title_text.count("\n") + 1
-    # Reserve more top space when the title has many lines
-    top_margin = max(0.88, 1.0 - 0.02 * n_title_lines)
-
-    fig.suptitle(title_text, fontsize=8, y=0.99, va="top")
-    fig.tight_layout(rect=[0, 0, 1, top_margin])
-
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(save_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
-
-def _generate_one_figure(args: Tuple) -> Optional[str]:
-    """Worker function to generate a single comparison figure.
-
-    Returns the key on success, or None on failure.
-    """
-    (
-        key,
-        image_path,
-        original_prompt,
-        editing_prompt,
-        output_images_dir_str,
-        comparisons_dir_str,
-        row_metrics,
-    ) = args
-
-    output_images_dir = Path(output_images_dir_str)
-    comparisons_dir = Path(comparisons_dir_str)
-
-    # Load per-scale images from saved directory
-    scale_dir = (
-        output_images_dir
-        / "scale_images"
-        / Path(image_path).parent
-        / Path(image_path).stem
-    )
-
-    # Auto-detect number of scales from saved files
-    src_scale_images = []
-    edit_scale_images = []
-    si = 0
-    while True:
-        src_scale_path = scale_dir / f"src_scale_{si}.png"
-        edit_scale_path = scale_dir / f"edit_scale_{si}.png"
-        if not src_scale_path.exists() or not edit_scale_path.exists():
-            break
-        src_scale_images.append(Image.open(src_scale_path).convert("RGB"))
-        edit_scale_images.append(Image.open(edit_scale_path).convert("RGB"))
-        si += 1
-
-    if si == 0:
-        raise RuntimeError(
-            f"Missing per-scale images for key {key} in {scale_dir}. "
-            "Please delete existing edited images and re-run inference "
-            "to generate per-scale reconstructions."
-        )
-
-    # Load change ratios if available
-    change_ratios = None
-    ratios_path = scale_dir / "change_ratios.json"
-    if ratios_path.exists():
-        with open(ratios_path) as f:
-            change_ratios = json.load(f)
-
-    # Load scale info if available
-    scale_info = None
-    info_path = scale_dir / "scale_info.json"
-    if info_path.exists():
-        with open(info_path) as f:
-            scale_info = json.load(f)
-
-    # Mirror directory structure in comparisons
-    save_path = comparisons_dir / Path(image_path).with_suffix(".png")
-
-    create_comparison_figure(
-        src_scale_images=src_scale_images,
-        edit_scale_images=edit_scale_images,
-        key=key,
-        source_prompt=original_prompt,
-        target_prompt=editing_prompt,
-        save_path=save_path,
-        change_ratios=change_ratios,
-        row_metrics=row_metrics,
-        scale_info=scale_info,
-    )
-    return key
-
-
-def save_comparison_figures(
-    items: Dict[str, Any],
-    data_path: Path,
-    output_images_dir: Path,
-    comparisons_dir: Path,
-    metrics_rows: List[Dict[str, Any]],
-    image_size: int = 512,
-) -> None:
-    """Generate comparison figures using per-scale reconstructed images (parallel)."""
-    print("\n[Comparisons] Generating scale-by-scale comparison figures...")
-
-    # Build lookup for metric rows
-    metrics_by_key = {r["file_id"]: r for r in metrics_rows}
-
-    # Prepare tasks
-    tasks = []
-    for key, item in items.items():
-        image_path = item["image_path"]
-        tgt_path = output_images_dir / image_path
-        if not tgt_path.exists():
-            continue
-
-        original_prompt = item["original_prompt"].replace("[", "").replace("]", "")
-        editing_prompt = item["editing_prompt"].replace("[", "").replace("]", "")
-
-        tasks.append(
-            (
-                key,
-                image_path,
-                original_prompt,
-                editing_prompt,
-                str(output_images_dir),
-                str(comparisons_dir),
-                metrics_by_key.get(key),
-            )
-        )
-
-    if not tasks:
-        print("[Comparisons] No figures to generate.")
-        return
-
-    n_workers = max(1, min(mp.cpu_count() // 5 * 4, len(tasks)))
-    print(
-        f"[Comparisons] Generating {len(tasks)} figures with"
-        f" {n_workers}/{mp.cpu_count()} workers..."
-    )
-
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-    with mp.Pool(n_workers) as pool:
-        results = pool.map(_generate_one_figure, tasks)
-
-    count = sum(1 for r in results if r is not None)
-    print(f"[Comparisons] Saved {count} comparison figures to {comparisons_dir}")
 
 
 # ===================================================================
@@ -1002,21 +1176,13 @@ def aggregate_results(
     for cat, cat_rows in sorted(by_cat.items()):
         summary[cat] = {}
         for m in ALL_METRICS:
-            vals = [
-                float(r[m])
-                for r in cat_rows
-                if m in r and r[m] != "nan" and np.isfinite(float(r[m]))
-            ]
+            vals = [float(r[m]) for r in cat_rows if m in r and r[m] != "nan" and np.isfinite(float(r[m]))]
             summary[cat][m] = float(np.mean(vals)) if vals else float("nan")
 
     # Overall
     summary["overall"] = {}
     for m in ALL_METRICS:
-        vals = [
-            float(r[m])
-            for r in rows
-            if m in r and r[m] != "nan" and np.isfinite(float(r[m]))
-        ]
+        vals = [float(r[m]) for r in rows if m in r and r[m] != "nan" and np.isfinite(float(r[m]))]
         summary["overall"][m] = float(np.mean(vals)) if vals else float("nan")
 
     return summary
@@ -1046,51 +1212,45 @@ def save_results(
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(rounded_rows)
-        print(f"[Results] Per-image metrics saved to {csv_path}")
+        logger.info(f"[Results] Per-image metrics saved to {csv_path}")
 
     # Summary JSON
     summary_path = output_dir / "summary.json"
     with open(summary_path, "w") as f:
         json.dump(summary, f, indent=2)
-    print(f"[Results] Summary saved to {summary_path}")
+    logger.info(f"[Results] Summary saved to {summary_path}")
 
 
 def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
-    """Pretty-print a summary table to stdout."""
-    print("\n" + "=" * 70)
-    print("Results Summary (Mean values)")
-    print("=" * 70)
+    """Pretty-print two summary tables to stdout using rich."""
+    console = Console()
 
-    # Shorter display names
-    display = {m: m[:22] for m in ALL_METRICS}
+    def _format(val: float) -> str:
+        return f"{val:.4f}" if np.isfinite(val) else "nan"
 
-    header = ["Category"] + [display[m] for m in ALL_METRICS]
-    col_w = 24
-    print(" | ".join(f"{h:>{col_w}}" for h in header))
-    print("-" * (col_w + 3) * (len(ALL_METRICS) + 1))
+    def _build_table(title: str, metrics: List[str]) -> Table:
+        table = Table(title=title, show_lines=True)
+        table.add_column("Category", style="cyan", no_wrap=True)
+        for m in metrics:
+            table.add_column(m, justify="right", style="green")
 
-    for cat in sorted(k for k in summary if k != "overall"):
-        row = [f"Cat {cat}"] + [
-            (
-                f"{summary[cat].get(m, float('nan')):.4f}"
-                if np.isfinite(summary[cat].get(m, float("nan")))
-                else "nan"
+        for cat in sorted(k for k in summary if k != "overall"):
+            table.add_row(
+                f"Cat {cat}",
+                *[_format(summary[cat].get(m, float("nan"))) for m in metrics],
             )
-            for m in ALL_METRICS
-        ]
-        print(" | ".join(f"{v:>{col_w}}" for v in row))
 
-    print("-" * (col_w + 3) * (len(ALL_METRICS) + 1))
-    row = ["Overall"] + [
-        (
-            f"{summary['overall'].get(m, float('nan')):.4f}"
-            if np.isfinite(summary["overall"].get(m, float("nan")))
-            else "nan"
+        table.add_row(
+            "[bold]Overall[/bold]",
+            *[f"[bold]{_format(summary['overall'].get(m, float('nan')))}[/bold]" for m in metrics],
+            style="yellow",
         )
-        for m in ALL_METRICS
-    ]
-    print(" | ".join(f"{v:>{col_w}}" for v in row))
-    print("=" * 70)
+        return table
+
+    console.print()
+    console.print(_build_table("PIE-Bench Metrics (Mean)", PIE_BENCH_METRICS))
+    console.print()
+    console.print(_build_table("Blur & Artifact Metrics (Mean)", BLUR_METRICS + ARTIFACT_METRICS))
 
 
 # ===================================================================
@@ -1098,7 +1258,33 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
 # ===================================================================
 
 
-VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "isrr", "pmc_mpt"}
+VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "dcre_scope", "bitresedit", "isrr", "pmc_mpt"}
+
+
+def _completed_evaluation_artifacts(output_dir: Path) -> Dict[str, Path]:
+    """Return the artifact paths that indicate a completed evaluation run."""
+    return {
+        "summary_json": output_dir / "summary.json",
+        "html_report": output_dir / "evaluation_report.html",
+    }
+
+
+def _should_skip_existing_evaluation(output_dir: Path) -> bool:
+    """Check if a full evaluation already exists in *output_dir*."""
+    if not output_dir.exists():
+        return False
+
+    artifacts = _completed_evaluation_artifacts(output_dir)
+    has_all_artifacts = all(path.exists() for path in artifacts.values())
+    if not has_all_artifacts:
+        return False
+
+    logger.info("\n[Skip] Existing evaluation artifacts detected. Skipping this run:")
+    logger.info(f"  Output directory: {output_dir}")
+    logger.info(f"  Summary metrics:  {artifacts['summary_json']}")
+    logger.info(f"  HTML report:      {artifacts['html_report']}")
+    logger.info("  Reminder: delete these files (or change --output-dir) to re-run evaluation.")
+    return True
 
 
 def parse_args() -> argparse.Namespace:
@@ -1147,6 +1333,16 @@ def parse_args() -> argparse.Namespace:
         help="Seed for deterministic sampling (default: 42)",
     )
     parser.add_argument(
+        "--runtime-seed",
+        type=int,
+        default=None,
+        help=(
+            "Override cfg.runtime.seed (the inference seed passed to the editor). "
+            "When None, cfg.runtime.seed from the yaml is used (default: 42). "
+            "Use this to quantify inference-seed variance across otherwise identical runs."
+        ),
+    )
+    parser.add_argument(
         "--skip-inference",
         action="store_true",
         help="Skip editing, only evaluate existing results",
@@ -1173,8 +1369,7 @@ def parse_args() -> argparse.Namespace:
         metavar="KEY=VALUE",
         default=None,
         help=(
-            "Override edit config parameters as key=value pairs. "
-            "Example: --edit-override gamma=6 threshold=0.3 cfg=4.0"
+            "Override edit config parameters as key=value pairs. Example: --edit-override gamma=6 threshold=0.3 cfg=4.0"
         ),
     )
     parser.add_argument(
@@ -1185,6 +1380,57 @@ def parse_args() -> argparse.Namespace:
             "Number of inference worker processes. Default: one per GPU. "
             "When num_workers > num_gpus, workers are evenly distributed "
             "across GPUs with higher-indexed GPUs getting extra workers."
+        ),
+    )
+    parser.add_argument(
+        "--worker-timeout-s",
+        type=float,
+        default=3600.0,
+        help=(
+            "Timeout in seconds for each multiprocessing stage (worker "
+            "loading/progress/result collection). If exceeded, pending "
+            "workers are reported and the run fails fast. Default: 3600."
+        ),
+    )
+    parser.add_argument(
+        "--example-key",
+        type=str,
+        default=None,
+        help=(
+            "Run on a single specific example by its annotation key "
+            "(e.g. '000000000010'). Overrides --num-samples and sampling."
+        ),
+    )
+    parser.add_argument(
+        "--categories",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated PIE-Bench editing_type_id values to keep "
+            "(e.g. '1,4,5,6,7,8,9' for the seven change categories). "
+            "Default: keep all categories."
+        ),
+    )
+    parser.add_argument(
+        "--edit-config",
+        type=str,
+        default="default",
+        help=(
+            "Name (without .yaml) of the edit-config preset under "
+            "evaluation/conf/edit/ to load. Use 'ep_ctarcfg' to select "
+            "the GeoCFG-A2 phrase-contrast Bernoulli AR-CFG preset; "
+            "default 'default' loads default.yaml (the existing behaviour)."
+        ),
+    )
+    parser.add_argument(
+        "--model-config",
+        type=str,
+        default="default",
+        help=(
+            "Name (without .yaml) of the model-config preset under "
+            "evaluation/conf/model/ to load. Use 'infinity_8b' to select "
+            "the 8B model (with the d56/f8/14 patchify VAE); default "
+            "'default' loads default.yaml (the existing 2B model)."
         ),
     )
     return parser.parse_args()
@@ -1204,13 +1450,17 @@ def run_single_method(
     output_images_dir = output_dir / "annotation_images"
     comparisons_dir = output_dir / "comparisons"
 
-    print("\n" + "=" * 70)
-    print(f"Running method: {method.upper()}")
-    print(f"  Output: {output_dir}")
-    print("=" * 70)
+    logger.info("\n" + "=" * 70)
+    logger.info(f"Running method: {method.upper()}")
+    logger.info(f"  Output: {output_dir}")
+    logger.info("=" * 70)
+
+    if _should_skip_existing_evaluation(output_dir):
+        return
 
     # ---- Phase 1: Inference ----
     if not args.skip_inference:
+        os.environ["RUN_FULL_EVAL_SKIP_COMPARISONS"] = "1" if args.skip_comparisons else "0"
         output_images_dir.mkdir(parents=True, exist_ok=True)
         run_inference(
             method=method,
@@ -1220,9 +1470,13 @@ def run_single_method(
             output_images_dir=output_images_dir,
             edit_overrides=getattr(args, "_edit_overrides_dict", None),
             num_workers=num_workers,
+            worker_timeout_s=args.worker_timeout_s,
+            runtime_seed=getattr(args, "runtime_seed", None),
+            edit_config=getattr(args, "edit_config", "default"),
+            model_config=getattr(args, "model_config", "default"),
         )
     else:
-        print("\n[Inference] Skipped (--skip-inference)")
+        logger.info("\n[Inference] Skipped (--skip-inference)")
 
     # ---- Phase 2: Evaluation ----
     metrics_rows: List[Dict[str, Any]] = []
@@ -1236,9 +1490,7 @@ def run_single_method(
             try:
                 _eval_gpu_id = int(_eval_dev_str)
             except ValueError as exc:
-                raise ValueError(
-                    f"Invalid --eval-device value: {args.eval_device!r}"
-                ) from exc
+                raise ValueError(f"Invalid --eval-device value: {args.eval_device!r}") from exc
             eval_gpu_ids = [_eval_gpu_id]
             # Also set CUDA_VISIBLE_DEVICES for consistency, though workers rely on gpu_ids
             os.environ["CUDA_VISIBLE_DEVICES"] = str(_eval_gpu_id)
@@ -1251,28 +1503,36 @@ def run_single_method(
             output_images_dir=output_images_dir,
             gpu_ids=eval_gpu_ids,
             num_workers=num_workers,
+            worker_timeout_s=args.worker_timeout_s,
         )
 
         if metrics_rows:
             summary = aggregate_results(metrics_rows, annotation_file)
             save_results(metrics_rows, summary, output_dir)
             print_summary_table(summary)
+            generate_html_report(
+                rows=metrics_rows,
+                summary=summary,
+                items=items,
+                data_path=data_path,
+                output_images_dir=output_images_dir,
+                output_dir=output_dir,
+            )
         else:
-            print("[Evaluation] No metrics computed — no edited images found.")
+            logger.info("[Evaluation] No metrics computed — no edited images found.")
     else:
-        print("\n[Evaluation] Skipped (--skip-eval)")
+        logger.info("\n[Evaluation] Skipped (--skip-eval)")
 
     # ---- Phase 3: Comparison figures ----
     if not args.skip_comparisons:
         save_comparison_figures(
             items=items,
-            data_path=data_path,
             output_images_dir=output_images_dir,
             comparisons_dir=comparisons_dir,
             metrics_rows=metrics_rows,
         )
     else:
-        print("\n[Comparisons] Skipped (--skip-comparisons)")
+        logger.info("\n[Comparisons] Skipped (--skip-comparisons)")
 
 
 def _cast_override_value(edit_cfg: Any, key: str, value_str: str) -> Any:
@@ -1301,16 +1561,14 @@ def _cast_override_value(edit_cfg: Any, key: str, value_str: str) -> Any:
                 return int(value_str)
             except ValueError:
                 raise ValueError(
-                    f"Cannot cast edit override {key}={value_str!r} to int "
-                    f"(existing default is {existing!r})"
+                    f"Cannot cast edit override {key}={value_str!r} to int (existing default is {existing!r})"
                 ) from None
         if isinstance(existing, float):
             try:
                 return float(value_str)
             except ValueError:
                 raise ValueError(
-                    f"Cannot cast edit override {key}={value_str!r} to float "
-                    f"(existing default is {existing!r})"
+                    f"Cannot cast edit override {key}={value_str!r} to float (existing default is {existing!r})"
                 ) from None
         if isinstance(existing, str):
             # Keep as-is; never auto-cast strings
@@ -1345,14 +1603,14 @@ def _parse_edit_overrides(
     overrides: Dict[str, str] = {}
     for item in raw_overrides:
         if "=" not in item:
-            print(f"WARNING: Ignoring invalid override (no '='): {item!r}")
+            logger.warning(f"Ignoring invalid override (no '='): {item!r}")
             continue
         key, value_str = item.split("=", 1)
         key = key.strip()
         value_str = value_str.strip()
 
         if not key:
-            print(f"WARNING: Ignoring override with empty key: {item!r}")
+            logger.warning(f"Ignoring override with empty key: {item!r}")
             continue
 
         overrides[key] = value_str
@@ -1363,6 +1621,10 @@ def _parse_edit_overrides(
 def main() -> None:
     args = parse_args()
 
+    if args.worker_timeout_s is not None and args.worker_timeout_s <= 0:
+        logger.error("--worker-timeout-s must be > 0 when provided")
+        sys.exit(1)
+
     # Parse edit overrides from CLI
     edit_overrides = _parse_edit_overrides(args.edit_override)
     args._edit_overrides_dict = edit_overrides  # noqa: SLF001
@@ -1371,8 +1633,8 @@ def main() -> None:
     methods = [m.strip() for m in args.method.split(",")]
     invalid = [m for m in methods if m not in VALID_METHODS]
     if invalid:
-        print(f"ERROR: Invalid method(s): {', '.join(invalid)}")
-        print(f"Valid methods: {', '.join(sorted(VALID_METHODS))}")
+        logger.error(f"Invalid method(s): {', '.join(invalid)}")
+        logger.error(f"Valid methods: {', '.join(sorted(VALID_METHODS))}")
         sys.exit(1)
 
     # Parse GPU IDs
@@ -1382,41 +1644,64 @@ def main() -> None:
     data_path = Path(args.data_dir).resolve()
     base_output_dir = Path(args.output_dir).resolve()
 
-    print("=" * 70)
-    print("Comprehensive PIE-Bench Evaluation")
-    print(f"  Methods:    {', '.join(methods)}")
-    print(f"  GPUs:       {gpu_ids}")
-    print(f"  Data:       {data_path}")
-    print(f"  Output:     {base_output_dir}")
-    print(f"  Samples:    {args.num_samples or 'all'}")
-    print(f"  Seed:       {args.seed}")
-    print(f"  Skip infer: {args.skip_inference}")
+    logger.info("=" * 70)
+    logger.info("Comprehensive PIE-Bench Evaluation")
+    logger.info(f"  Methods:    {', '.join(methods)}")
+    logger.info(f"  GPUs:       {gpu_ids}")
+    logger.info(f"  Data:       {data_path}")
+    logger.info(f"  Output:     {base_output_dir}")
+    logger.info(f"  Samples:    {args.num_samples or 'all'}")
+    logger.info(f"  Seed:       {args.seed}")
+    if getattr(args, "runtime_seed", None) is not None:
+        logger.info(f"  Runtime seed override: {args.runtime_seed}")
+    logger.info(f"  Skip infer: {args.skip_inference}")
+    logger.info(f"  Worker timeout (s): {args.worker_timeout_s if args.worker_timeout_s is not None else 'disabled'}")
     if edit_overrides:
-        print(f"  Edit overrides: {edit_overrides}")
-    print("=" * 70)
+        logger.info(f"  Edit overrides: {edit_overrides}")
+    logger.info("=" * 70)
 
     # Load annotations
     mapping_path = data_path / "mapping_file.json"
     if not mapping_path.exists():
-        print(f"ERROR: Mapping file not found: {mapping_path}")
+        logger.error(f"Mapping file not found: {mapping_path}")
         sys.exit(1)
 
     with open(mapping_path) as f:
         annotation_file = json.load(f)
-    print(f"Loaded {len(annotation_file)} annotations")
+    logger.info(f"Loaded {len(annotation_file)} annotations")
 
-    # Sample examples (shared across methods)
-    items = sample_examples(
-        annotation_file, args.num_samples, args.seed, base_output_dir
-    )
-    print(f"Working with {len(items)} examples")
+    # Optional category filter keeps only the requested editing_type_id values
+    # so downstream sampling, inference, and evaluation skip the rest.
+    if args.categories:
+        wanted = {c.strip() for c in args.categories.split(",") if c.strip()}
+        before = len(annotation_file)
+        annotation_file = {
+            k: v for k, v in annotation_file.items() if str(v.get("editing_type_id")) in wanted
+        }
+        logger.info(
+            f"  Category filter: kept {len(annotation_file)}/{before} annotations "
+            f"(categories={sorted(wanted)})"
+        )
+
+    # Select examples: single key or sampled set
+    if args.example_key is not None:
+        key = args.example_key
+        if key not in annotation_file:
+            logger.error(f"Example key {key!r} not found in {mapping_path}")
+            logger.info(f"  Available keys start with: {', '.join(sorted(annotation_file.keys())[:5])} ...")
+            sys.exit(1)
+        items = {key: annotation_file[key]}
+        logger.info(f"Running on single example: {key}")
+    else:
+        items = sample_examples(annotation_file, args.num_samples, args.seed, base_output_dir)
+    logger.info(f"Working with {len(items)} examples")
 
     # Run each method sequentially
     for i, method in enumerate(methods, 1):
         if len(methods) > 1:
-            print("\n" + "#" * 70)
-            print(f"# Method {i}/{len(methods)}: {method}")
-            print("#" * 70)
+            logger.info("\n" + "#" * 70)
+            logger.info(f"# Method {i}/{len(methods)}: {method}")
+            logger.info("#" * 70)
             # Each method gets its own subdirectory
             output_dir = base_output_dir / method
         else:
@@ -1435,14 +1720,14 @@ def main() -> None:
             num_workers=args.num_workers,
         )
 
-    print("\n" + "=" * 70)
-    print("Done!")
+    logger.info("\n" + "=" * 70)
+    logger.info("Done!")
     if len(methods) > 1:
         for method in methods:
-            print(f"  {method}: {base_output_dir / method}")
+            logger.info(f"  {method}: {base_output_dir / method}")
     else:
-        print(f"  Output directory: {base_output_dir}")
-    print("=" * 70)
+        logger.info(f"  Output directory: {base_output_dir}")
+    logger.info("=" * 70)
 
 
 if __name__ == "__main__":
