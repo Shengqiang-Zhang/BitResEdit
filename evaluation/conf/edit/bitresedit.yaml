@@ -4,8 +4,17 @@
 # with ResEdit's per-scale gated source-anchored residual + GT-mask
 # composite enabled. This is the full BitEdit + ResEdit stack referenced
 # in the ablation table (chapters/ablation.tex tab:ablation:components).
+#
+# HP-search apex (B__0114, 2026-05-14): cfg, arcfg_eta, and
+# gt_mask_dilation_kernel are set to the values that the BitResEdit
+# Sobol sweep validated as the strict-gate apex (PIE-Bench N=700, K=3
+# seeds; passes per-cat gate cleanly; psnr +0.6 dB, lpips -6%, struct
+# -2%, clip-T/E essentially flat vs the pre-HP defaults). All other
+# knobs (including soft_mask_*) remain at the pre-HP defaults because
+# apply_soft_mask=False keeps the soft-mask gate disabled. See
+# plan/bitresedit_hpsearch.md for the full search.
 
-cfg: 3.0
+cfg: 4.0392
 tau: 1.0
 top_k: 900
 top_p: 0.97
@@ -43,6 +52,9 @@ cross_attn_token_saliency_power: 1.0
 cross_attn_scale_consistency_ema: 0.6
 composite_blur_kernel: 5
 composite_blur_sigma: 2.0
+# HP-search apex (B__0114): smaller GT-mask dilation kernel (7 vs the
+# editor's default 9) tightens the composite mask boundary slightly.
+gt_mask_dilation_kernel: 7
 soft_mask_temperature: 10.0
 soft_mask_threshold: 0.5
 elastic_gating_alpha: 1.0
@@ -64,7 +76,7 @@ elastic_gate_tgt_blend: 0.0
 
 # GeoCFG-Cluster Component A: source-negative AR-CFG (active).
 arcfg_mode: source_negative_v1
-arcfg_eta: 1.0
+arcfg_eta: 2.3898
 arcfg_eta_anneal_schedule: linear_decay
 arcfg_eta_clamp: 5.0
 arcfg_neutral_prefix_source_forward: true
