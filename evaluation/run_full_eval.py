@@ -1546,16 +1546,22 @@ def _cast_override_value(edit_cfg: Any, key: str, value_str: str) -> Any:
     type (``str``, ``int``, ``float``, ``bool``, or ``NoneType``).  For
     unknown keys the value is auto-cast with the int → float → str
     heuristic.
+
+    Bug fix 2026-05-20: the existing-type lookup runs BEFORE the
+    null/None short-circuit so that str-typed enum keys (e.g.
+    ``arcfg_eta_anneal_schedule="none"``) preserve the literal string
+    instead of being coerced to Python ``None`` by the case-insensitive
+    null check. The Phase A2 schedule probes hit this — "none" is a
+    valid enum value, not a request to null the field.
     """
     from omegaconf import OmegaConf
 
     low = value_str.lower()
 
-    # Handle null / None regardless of target type
-    if low in ("null", "none"):
-        return None
-
-    # If the key exists in the config, cast to the same type
+    # If the key exists in the config, cast to the same type FIRST so a
+    # str-typed enum like ``arcfg_eta_anneal_schedule="none"`` is
+    # preserved as a string instead of being clobbered to Python None by
+    # the null/None short-circuit further down.
     if OmegaConf.is_dict(edit_cfg) and key in edit_cfg:
         existing = OmegaConf.select(edit_cfg, key)
         if isinstance(existing, bool):
@@ -1575,9 +1581,16 @@ def _cast_override_value(edit_cfg: Any, key: str, value_str: str) -> Any:
                     f"Cannot cast edit override {key}={value_str!r} to float (existing default is {existing!r})"
                 ) from None
         if isinstance(existing, str):
-            # Keep as-is; never auto-cast strings
+            # Keep as-is; never auto-cast strings (preserves "none"
+            # / "null" literals for enum-style str-typed keys).
             return value_str
-        # existing is None – fall through to auto-cast
+        # existing is None – fall through to auto-cast / null handling
+
+    # Handle null / None for keys without a typed default (or with a
+    # None default) — explicit "null"/"none" still resolves to Python None
+    # so callers can intentionally clear a field.
+    if low in ("null", "none"):
+        return None
 
     # Auto-cast for unknown keys (or keys whose default is None)
     if low in ("true", "false"):
