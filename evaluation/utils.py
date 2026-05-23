@@ -437,9 +437,36 @@ def create_editor(
             device=device,
             dtype=dtype,
         )
+    elif method == "rl_editor":
+        # Plan §3185-3189 / Task 1.7: Stage-1 (and later Stage-2/3) editor
+        # wrapped for the PIE-Bench eval harness. Stage 1 evals leave
+        # ``controller=None`` so edit_image reduces to a deterministic
+        # commit-only AR decode under the trained LoRA + source-cross-
+        # attn adapter loaded from ``adapter_ckpt``.
+        from pathlib import Path
+
+        from var_editing_with_rl.rl_editor import RLEditor
+
+        edit_cfg = cfg.edit
+        adapter_ckpt = edit_cfg.get("adapter_ckpt", None)
+        if adapter_ckpt is None:
+            raise ValueError(
+                "method=rl_editor requires edit.adapter_ckpt (path to a "
+                "Stage-1 / Stage-1.5 adapter checkpoint)."
+            )
+        return RLEditor(
+            model=infinity,
+            vae=vae,
+            text_encoder=text_encoder,
+            text_tokenizer=text_tokenizer,
+            adapter_ckpt=Path(adapter_ckpt),
+            controller=None,
+            device=device,
+            dtype=dtype,
+        )
     else:
         raise ValueError(
-            f"Unknown editing method: {method}. Supported: aredit, avsi_robust, sfde, csas, dcre, dcre_scope, bitresedit, isrr, pmc_mpt"
+            f"Unknown editing method: {method}. Supported: aredit, avsi_robust, sfde, csas, dcre, dcre_scope, bitresedit, isrr, pmc_mpt, rl_editor"
         )
 
 
@@ -628,6 +655,27 @@ def call_edit_image(
             scale_schedule=scale_schedule,
             gt_mask=gt_mask,
             return_intermediates=return_intermediates,
+        )
+    elif method == "rl_editor":
+        # RLEditor.edit_image takes (source_image, editing_prompt, mask=None,
+        # seed=...) and derives its own scale schedule from the source shape;
+        # ignore the caller's pre-built schedule. gt_mask comes in as
+        # [H, W] from run_pie_bench.py; expand to [B=1, 1, H, W].
+        mask = None
+        if gt_mask is not None:
+            m = gt_mask
+            while m.dim() < 4:
+                m = m.unsqueeze(0)
+            mask = m
+        return editor.edit_image(
+            source_image=image,
+            editing_prompt=target_prompt,
+            mask=mask,
+            seed=cfg.runtime.seed,
+            cfg=edit_cfg.cfg,
+            max_resamples=edit_cfg.get("max_resamples", 2),
+            max_total_resamples=edit_cfg.get("max_total_resamples", 6),
+            max_rollbacks=edit_cfg.get("max_rollbacks", 1),
         )
     else:
         raise ValueError(f"Unknown editing method: {method}")
