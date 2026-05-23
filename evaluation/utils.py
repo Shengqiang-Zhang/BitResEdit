@@ -485,6 +485,7 @@ def call_edit_image(
     editing_prompt_raw: Optional[str] = None,
     blended_word: Optional[str] = None,
     editing_type_id: Optional[str] = None,
+    editing_instruction: Optional[str] = None,
 ):
     """Call the edit_image method with method-specific parameters.
 
@@ -661,6 +662,17 @@ def call_edit_image(
         # seed=...) and derives its own scale schedule from the source shape;
         # ignore the caller's pre-built schedule. gt_mask comes in as
         # [H, W] from run_pie_bench.py; expand to [B=1, 1, H, W].
+        #
+        # IMPORTANT — train/test prompt convention. Stage 1 training feeds
+        # the imperative ``instruction`` from each row's JSONL
+        # (var_editing_with_rl.trainer_stage1:132). The PIE-Bench harness
+        # default ``target_prompt`` is the bracket-stripped *editing_prompt*
+        # (full target caption like "a slanted rusty mountain bicycle...")
+        # — a different text distribution than instructions
+        # ("Make the frame rusty"). Prefer ``editing_instruction`` when
+        # supplied; fall back to ``target_prompt`` only when the caller
+        # cannot provide the instruction.
+        text_input = editing_instruction or target_prompt
         mask = None
         if gt_mask is not None:
             m = gt_mask
@@ -669,7 +681,7 @@ def call_edit_image(
             mask = m
         return editor.edit_image(
             source_image=image,
-            editing_prompt=target_prompt,
+            editing_prompt=text_input,
             mask=mask,
             seed=cfg.runtime.seed,
             cfg=edit_cfg.cfg,
