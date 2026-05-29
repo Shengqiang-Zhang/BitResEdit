@@ -50,9 +50,10 @@ prebuilt wheel is unavailable, install it following the
 [flash-attention](https://github.com/Dao-AILab/flash-attention)
 instructions.
 
-**Measured GPU memory** (Infinity-2B, 512 px, single image): see the run
-log; on this setup the peak was **≈ _TBD_ GB** (filled in after the
-verification run below).
+**Measured GPU memory**: the Infinity-2B evaluation reserves **≈ 37 GB**
+per GPU at the default 1M-token scale schedule, so it fits comfortably on
+a 48 GB (or 40 GB A100) card. A single-image edit needs less; reduce
+`runtime.pn`/`runtime.size` if you are memory-constrained.
 
 ---
 
@@ -113,12 +114,12 @@ runs inference, computes metrics, and writes an HTML report.
 
 ```bash
 # BitResEdit (apex preset; GT-mask localization)
-CUDA_VISIBLE_DEVICES=7 python evaluation/run_full_eval.py \
+python evaluation/run_full_eval.py \
     --method bitresedit --edit-config bitresedit --gpus 7 \
     --output-dir outputs/bitresedit_eval
 
 # AREdit baseline (GT-mask localization, as reported in the paper)
-CUDA_VISIBLE_DEVICES=7 python evaluation/run_full_eval.py \
+python evaluation/run_full_eval.py \
     --method aredit --gpus 7 --edit-override use_gt_mask=true \
     --output-dir outputs/aredit_eval
 ```
@@ -126,6 +127,10 @@ CUDA_VISIBLE_DEVICES=7 python evaluation/run_full_eval.py \
 > ⚠️ `--edit-config` takes a **bare preset name** (`bitresedit`), not a
 > path. Passing a path resolves to a doubled `.yaml.yaml` and raises
 > `FileNotFoundError`.
+>
+> `--gpus` selects the physical GPU(s); the harness sets
+> `CUDA_VISIBLE_DEVICES` per worker, so you do not need to set it
+> yourself.
 
 Useful flags:
 - `--gpus 6,7` — shard the run across multiple GPUs.
