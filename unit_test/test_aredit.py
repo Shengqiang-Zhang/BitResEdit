@@ -5,7 +5,7 @@ These tests cover the core utility functions and AREdit class methods
 that can be tested in isolation without requiring the full model setup.
 
 Run with:
-    python -m pytest AREdit/test_aredit.py -v
+    python -m pytest unit_test/test_aredit.py -v
 """
 
 import os
@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import torch
 
-from .utils import (
+from AREdit.utils import (
     compute_kl_divergence,
     compute_tv_distance,
     load_image,
@@ -288,7 +288,7 @@ class TestComputeAdaptiveMask:
 
     def setup_method(self):
         """Create a minimal AREdit-like object for testing."""
-        from .aredit import AREdit
+        from AREdit.aredit import AREdit
 
         # Create a minimal mock that has the method bound
         class MockAREdit:
@@ -372,7 +372,7 @@ class TestReassembleTokens:
 
     def setup_method(self):
         """Create a minimal mock for testing."""
-        from .aredit import AREdit
+        from AREdit.aredit import AREdit
 
         class MockAREdit:
             pass
@@ -492,7 +492,7 @@ class TestCacheReconstruction:
                 load_visual_tokenizer,
             )
 
-            from .aredit import AREdit
+            from AREdit.aredit import AREdit
         except ImportError:
             pytest.skip("Required modules not available")
 
@@ -733,11 +733,11 @@ class TestCacheReconstruction:
 
         To use this test, add your image paths to the parametrize decorator above,
         or run with:
-            python -m pytest AREdit/test_aredit.py::TestCacheReconstruction::test_cache_reconstruction_with_image -v
+            python -m pytest unit_test/test_aredit.py::TestCacheReconstruction::test_cache_reconstruction_with_image -v
         """
         import numpy as np
 
-        from .utils import load_image
+        from AREdit.utils import load_image
 
         aredit, args = setup_aredit
 
@@ -814,7 +814,7 @@ class TestCacheReconstruction:
         print(f"VAE direct difference (from original): {diff_vae}")
 
         # Save comparison images for visual inspection
-        from .utils import save_image
+        from AREdit.utils import save_image
 
         save_dir = "test_outputs"
         os.makedirs(save_dir, exist_ok=True)
@@ -859,7 +859,7 @@ class TestComputeMaxReassembleScale:
 
     @staticmethod
     def _call(input_h, input_w, schedule, patchify=False):
-        from .aredit import AREdit
+        from AREdit.aredit import AREdit
 
         return AREdit._compute_max_reassemble_scale(
             input_h, input_w, schedule, patchify

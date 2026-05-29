@@ -3,7 +3,7 @@
 These tests verify (1) the constructor accepts and validates the four new
 knob groups, (2) ``_prepare_gt_mask_gate`` produces sharper transitions
 when ``apply_soft_mask=True``, and (3) ``evaluation/utils.py`` aliases
-``composite_blur_*`` to ``gt_mask_blur_*`` so DCRE-style overrides flow
+``composite_blur_*`` to ``gt_mask_blur_*`` so config overrides flow
 through to BitResEdit. No GPU is required — the editor is constructed
 with ``MagicMock`` model/vae/text encoder stand-ins; the heavy
 ``edit_image`` AR loop is not exercised.

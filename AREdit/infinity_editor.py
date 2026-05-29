@@ -8,8 +8,9 @@ passes, attention refinement, etc.) from AREdit so that both discrete-token
 and continuous-code-space editors can reuse it without duplication.
 
 Two families of editors extend this base:
-  - AREdit family (discrete token reassembly): AREdit, ISRR, PMC_MPT, CSAS, CAMEdit
-  - ResidualEditor family (continuous code-space residual injection): DCRE, ECB, GBG, FDRI, SFDE
+  - AREdit family (discrete token reassembly), and
+  - ResidualEditor family (continuous code-space residual injection,
+    e.g. BitResEdit).
 """
 
 import logging
@@ -412,7 +413,7 @@ class _RefinedCrossAttention(nn.Module):
                 1.0,
             )
 
-        # Named source-group capture used by SCOPE-style scene decomposition.
+        # Named source-group capture used for scene decomposition.
         if (
             self.state.capture_named_src_edit_region
             and self.state.named_src_edit_token_groups is not None
@@ -433,7 +434,7 @@ class _RefinedCrossAttention(nn.Module):
                     self.state.named_src_edit_token_weight_power,
                 )
 
-        # Named target-group capture used by SCOPE-style target intent maps.
+        # Named target-group capture used for target intent maps.
         if (
             self.state.capture_named_tgt_edit_region
             and self.state.named_tgt_edit_token_groups is not None
@@ -941,7 +942,7 @@ class InfinityEditor:
         )
 
     def _compute_edit_layout(self, source_prompt: str, target_prompt: str) -> PromptEditLayout:
-        """Compute an operation-aware prompt diff for SCOPE-style editing."""
+        """Compute an operation-aware prompt diff for region-targeted editing."""
         import difflib
 
         src_tokens = self._tokenize_prompt(source_prompt)
@@ -1762,12 +1763,9 @@ class InfinityEditor:
 
         cross_attn_extractor = None
         if capture_cross_attn:
-            from AVSI_robust.hooks import CrossAttentionExtractor
-
-            cross_attn_extractor = CrossAttentionExtractor(
-                self.model, target_layers=cross_attn_layers
+            raise NotImplementedError(
+                "cross-attention capture is not available in this release build."
             )
-            cross_attn_extractor.register_hooks()
 
         # Enable KV caching
         self._enable_kv_caching(True)
@@ -1897,7 +1895,7 @@ class InfinityEditor:
         - entries: List with .gt_indices attribute
 
         Args:
-            cache: Cache object (EditCache, AVSICache, RobustCache, etc.)
+            cache: Cache object (e.g. EditCache)
                    containing GT indices from source image caching
 
         Returns:

@@ -19,9 +19,9 @@ Usage:
     python evaluation/run_full_eval.py --method aredit --gpus 7 \
         --output-dir test_outputs/aredit_eval --skip-inference
 
-    # AVSI Robust method
-    python evaluation/run_full_eval.py --method avsi_robust --gpus 6,7 \
-        --output-dir test_outputs/avsi_eval --num-samples 50
+    # BitResEdit (mask-only, apex preset)
+    python evaluation/run_full_eval.py --method bitresedit --edit-config bitresedit \
+        --gpus 6,7 --output-dir test_outputs/bitresedit_eval --num-samples 50
 
     # Override edit config parameters (e.g. gamma for AREdit)
     python evaluation/run_full_eval.py --method aredit --gpus 7 \
@@ -343,7 +343,7 @@ def sample_examples(
 
 
 # ===================================================================
-# Inference workers  (reuses patterns from run_pie_bench.py)
+# Inference workers
 # ===================================================================
 
 
@@ -365,11 +365,11 @@ def _build_hydra_cfg(
             config field type (or auto-cast for new keys).
         runtime_seed: Optional override for ``cfg.runtime.seed`` (inference seed).
         edit_config: Name (without ``.yaml``) of the preset under
-            ``evaluation/conf/edit/`` to load — e.g. ``"ep_ctarcfg"`` to
-            select the GeoCFG-A2 preset. Defaults to ``"default"``.
+            ``evaluation/conf/edit/`` to load — e.g. ``"bitresedit"``.
+            Defaults to ``"default"``.
         model_config: Name (without ``.yaml``) of the preset under
-            ``evaluation/conf/model/`` to load — e.g. ``"infinity_8b"`` to
-            select the 8B model. Defaults to ``"default"`` (the 2B model).
+            ``evaluation/conf/model/`` to load. Defaults to ``"default"``
+            (the Infinity-2B model).
     """
     from omegaconf import OmegaConf
 
@@ -460,22 +460,6 @@ def worker_inference(
     failed = 0
     total_time = 0.0
 
-    # GeoCFG-A2 (plan §4.6): reset the parser-fallback counters at the
-    # start of each worker so the strict-threshold check fires on this
-    # worker's slice in isolation, and only enforce it for the dcre
-    # editor that actually consumes the parser output. The
-    # ``last_checked_cat0_total`` sentinel keeps the periodic check
-    # one-shot per cadence — without it, the modulo-20 trigger would
-    # re-fire on every non-cat-0 item between cat-0 example 20 and 21
-    # (each call is a no-op return but the redundancy is wasteful).
-    arcfg_check_active = (
-        method == "dcre"
-        and getattr(editor, "arcfg_mode", "off") == "ep_ctarcfg"
-        and hasattr(editor, "check_arcfg_parser_fallback_threshold")
-    )
-    if arcfg_check_active and hasattr(editor, "reset_arcfg_parser_fallback_stats"):
-        editor.reset_arcfg_parser_fallback_stats()
-    last_checked_cat0_total: int = -1
 
     tracker = _ProgressTracker(
         total=len(items),
@@ -484,18 +468,16 @@ def worker_inference(
     )
     for key, item in items:
         image_path = item["image_path"]
-        # Keep both bracket-preserving raw strings (used by the GeoCFG-A2
-        # edit-phrase parser via arcfg_mode=ep_ctarcfg) and the
-        # bracket-stripped strings (used for text-encoder conditioning,
-        # where ``[`` / ``]`` are out-of-vocab garbage). Stripping the
-        # raw strings before the editor sees them was the v1 bug that
-        # silently disabled the parser (plan §4.6).
+        # Keep both bracket-preserving raw strings (used by BitResEdit's
+        # edit-phrase parser) and the bracket-stripped strings (used for
+        # text-encoder conditioning, where ``[`` / ``]`` are out-of-vocab
+        # garbage).
         original_prompt_raw = item["original_prompt"]
         editing_prompt_raw = item["editing_prompt"]
         original_prompt = original_prompt_raw.replace("[", "").replace("]", "")
         editing_prompt = editing_prompt_raw.replace("[", "").replace("]", "")
         blended_word = item.get("blended_word")
-        # Normalise to a string so the cat-0 comparison in DCRE
+        # Normalise to a string so a cat-0 comparison
         # (``str(editing_type_id) == "0"``) works for any JSON-source
         # type — int, str, or float (PIE-Bench may load as int). A
         # non-numeric value is logged and treated as ``None`` rather
@@ -537,28 +519,12 @@ def worker_inference(
             scale_schedule = get_scale_schedule_from_resolution(img_h, img_w, pn=cfg.runtime.pn)
             scale_schedule = [(1, h, w) for _, h, w in scale_schedule]
 
-            # Load GT mask if mask data exists. DCREScope uses the mask for
-            # overlap statistics even when it does not apply it as the edit
-            # gate, so we decode it whenever the annotation provides one.
+            # Load the GT edit mask when needed. BitResEdit is
+            # unconditionally mask-only (the editor raises if gt_mask is
+            # None); AREdit uses it only when use_gt_mask is set.
             gt_mask = None
-            needs_gt_mask = (
-                method == "dcre_scope"
-                # BitResEdit is unconditionally mask-only — the editor
-                # raises if gt_mask is None, so we always decode the
-                # annotation mask regardless of the YAML use_gt_mask flag.
-                or method == "bitresedit"
-                or (
-                    method
-                    in (
-                        "aredit",
-                        "sfde",
-                        "csas",
-                        "dcre",
-                        "isrr",
-                        "pmc_mpt",
-                    )
-                    and cfg.edit.get("use_gt_mask", False)
-                )
+            needs_gt_mask = method == "bitresedit" or (
+                method == "aredit" and cfg.edit.get("use_gt_mask", False)
             )
             if needs_gt_mask:
                 mask_rle = item.get("mask")
@@ -577,7 +543,7 @@ def worker_inference(
                 gt_mask=gt_mask,
                 return_intermediates=True,
                 # Bracket-preserving raw prompts + parser metadata for
-                # GeoCFG-A2. Other methods ignore these (back-compat).
+                # BitResEdit's edit-phrase parser (ignored otherwise).
                 original_prompt_raw=original_prompt_raw,
                 editing_prompt_raw=editing_prompt_raw,
                 blended_word=blended_word,
@@ -594,58 +560,9 @@ def worker_inference(
             processed += 1
             tracker.advance()
 
-            # Persist the final replacement gate and GT mask for dcre_scope so
-            # downstream reports can render them as stand-alone PNGs.
-            if method == "dcre_scope" and intermediates is not None:
-                try:
-                    scope_dir = output_path / "scope_assets" / Path(image_path).parent / Path(image_path).stem
-                    scope_dir.mkdir(parents=True, exist_ok=True)
 
-                    gates = intermediates.get("gates", [])
-                    replace_masks = intermediates.get("scope_replace_masks_upsampled", [])
-                    final_gate_np = None
-                    # Prefer the SCOPE replace mask when available (captures the
-                    # semantics of the replacement region); fall back to the
-                    # composed final gate otherwise.
-                    for mask_list in (replace_masks, gates):
-                        for m in reversed(mask_list):
-                            if m is not None:
-                                arr = m.detach().float().cpu().numpy()
-                                arr = np.squeeze(arr)
-                                while arr.ndim > 2:
-                                    arr = arr[0]
-                                if arr.ndim == 1:
-                                    side = int(np.sqrt(arr.size))
-                                    if side * side == arr.size:
-                                        arr = arr.reshape(side, side)
-                                if arr.ndim == 2:
-                                    final_gate_np = np.clip(arr.astype(np.float32), 0.0, 1.0)
-                                    break
-                        if final_gate_np is not None:
-                            break
-
-                    if final_gate_np is not None:
-                        gate_pil = Image.fromarray((final_gate_np * 255).astype(np.uint8), mode="L")
-                        gate_pil = gate_pil.resize((img_w, img_h), Image.BILINEAR)
-                        gate_pil.save(str(scope_dir / "final_replacement_gate.png"))
-
-                    if gt_mask is not None:
-                        gt_np = gt_mask.detach().float().cpu().numpy()
-                        gt_np = np.squeeze(gt_np)
-                        if gt_np.ndim == 2:
-                            gt_pil = Image.fromarray((np.clip(gt_np, 0, 1) * 255).astype(np.uint8), mode="L")
-                            gt_pil = gt_pil.resize((img_w, img_h), Image.NEAREST)
-                            gt_pil.save(str(scope_dir / "gt_mask.png"))
-                except Exception as scope_err:
-                    logger.warning(f"Failed to save scope assets for {key}: {scope_err}")
-
-            # Save per-scale reconstructed images. We use ``if
-            # save_scale_images:`` rather than the prior
-            # ``if not save_scale_images: continue`` because that
-            # ``continue`` bypassed the GeoCFG-A2 parser-fallback
-            # check at the bottom of the for-loop whenever
-            # ``RUN_FULL_EVAL_SKIP_COMPARISONS=1`` (skip-scale-images
-            # mode), silently disabling the periodic abort.
+            # Save per-scale reconstructed images (used to build the
+            # comparison figures) unless skip-comparisons mode is set.
             if save_scale_images:
                 try:
                     from torchvision.utils import save_image as tv_save_image
@@ -692,53 +609,9 @@ def worker_inference(
             tracker.advance()
             continue
 
-        # GeoCFG-A2 (plan §4.6) periodic parser-fallback abort. Placed
-        # OUTSIDE the per-item try/except so a RuntimeError actually
-        # halts the worker instead of being swallowed and counted as a
-        # single failed item. The cadence is keyed on cat-0 stats and
-        # is one-shot per cadence (the ``last_checked_cat0_total``
-        # sentinel prevents re-firing on consecutive non-cat-0 items
-        # between cat-0 example 20 and 21).
-        if arcfg_check_active and hasattr(editor, "get_arcfg_parser_fallback_stats"):
-            stats = editor.get_arcfg_parser_fallback_stats()
-            cat0_total = int(stats["cat0_total"])
-            if (
-                cat0_total > 0
-                and cat0_total % 20 == 0
-                and cat0_total != last_checked_cat0_total
-            ):
-                last_checked_cat0_total = cat0_total
-                editor.check_arcfg_parser_fallback_threshold(min_edits=20)
 
     tracker.stop()
 
-    # Final GeoCFG-A2 fallback check at end of worker (catches the
-    # case where the worker chunk is < 20 cat-0 examples and the
-    # in-loop check above never fires).
-    if arcfg_check_active:
-        try:
-            editor.check_arcfg_parser_fallback_threshold(min_edits=20)
-        except RuntimeError as exc:
-            logger.error(
-                "[Worker %d] GeoCFG-A2 parser-fallback threshold exceeded "
-                "at end of worker: %s",
-                worker_idx,
-                exc,
-            )
-            raise
-        if hasattr(editor, "get_arcfg_parser_fallback_stats"):
-            stats = editor.get_arcfg_parser_fallback_stats()
-            logger.info(
-                "[Worker %d] GeoCFG-A2 parser fallback: %d/%d cat-0 "
-                "(%.1f%%), %d/%d total (%.1f%%)",
-                worker_idx,
-                int(stats["cat0_fallback"]),
-                int(stats["cat0_total"]),
-                stats["cat0_rate"] * 100,
-                int(stats["fallback"]),
-                int(stats["total"]),
-                stats["rate"] * 100,
-            )
 
     logger.info(
         f"\n[Worker {worker_idx}] Done: {processed} processed, {skipped} skipped, "
@@ -1262,7 +1135,7 @@ def print_summary_table(summary: Dict[str, Dict[str, float]]) -> None:
 # ===================================================================
 
 
-VALID_METHODS = {"aredit", "avsi_robust", "sfde", "csas", "dcre", "dcre_scope", "bitresedit", "isrr", "pmc_mpt"}
+VALID_METHODS = {"aredit", "bitresedit"}
 
 
 def _completed_evaluation_artifacts(output_dir: Path) -> Dict[str, Path]:
@@ -1302,7 +1175,7 @@ def parse_args() -> argparse.Namespace:
         default="aredit",
         help=(
             "Editing method(s), comma-separated for multiple "
-            "(e.g. 'sfde, csas'). "
+            "(e.g. 'aredit,bitresedit'). "
             f"Valid: {', '.join(sorted(VALID_METHODS))}. Default: aredit"
         ),
     )
@@ -1421,9 +1294,9 @@ def parse_args() -> argparse.Namespace:
         default="default",
         help=(
             "Name (without .yaml) of the edit-config preset under "
-            "evaluation/conf/edit/ to load. Use 'ep_ctarcfg' to select "
-            "the GeoCFG-A2 phrase-contrast Bernoulli AR-CFG preset; "
-            "default 'default' loads default.yaml (the existing behaviour)."
+            "evaluation/conf/edit/ to load. Use 'bitresedit' for the "
+            "BitResEdit apex preset; default 'default' loads default.yaml "
+            "(the AREdit baseline)."
         ),
     )
     parser.add_argument(
@@ -1432,9 +1305,8 @@ def parse_args() -> argparse.Namespace:
         default="default",
         help=(
             "Name (without .yaml) of the model-config preset under "
-            "evaluation/conf/model/ to load. Use 'infinity_8b' to select "
-            "the 8B model (with the d56/f8/14 patchify VAE); default "
-            "'default' loads default.yaml (the existing 2B model)."
+            "evaluation/conf/model/ to load; default 'default' loads "
+            "default.yaml (the Infinity-2B model)."
         ),
     )
     return parser.parse_args()

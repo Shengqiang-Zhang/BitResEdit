@@ -953,11 +953,11 @@ def test_apply_ep_ctarcfg_logodds_mode_invalid_raises() -> None:
 
 def test_pass1_legacy_broken_uses_cache() -> None:
     """§11.13 cell D / F: when ``arcfg_source_context_mode = 'pass1_legacy_broken'``,
-    the Pass-2 site at ``ResidualEdit/dcre.py`` swaps ``d_S_edit`` (same-
+    the Pass-2 site at ``ResidualEdit/bitresedit.py`` swaps ``d_S_edit`` (same-
     prefix log-odds at this scale) for the cache-derived log-odds
     ``Δℓ_S = ℓ_S(cache)[1] − ℓ_S(cache)[0]`` *before* guidance math.
 
-    This test inlines the exact dcre.py wiring expression
+    This test inlines the exact bitresedit.py wiring expression
     (``cache_entry.src_logits.reshape(B, p_k, d_dim, 2) → to_logodds``)
     so a refactor that changes the reshape order, the cache key, or
     the dtype cast is caught at unit-test time rather than only by a
@@ -980,9 +980,9 @@ def test_pass1_legacy_broken_uses_cache() -> None:
     """
     torch.manual_seed(0)
     B, P_k, D = 1, 4, 3
-    # Replicate the dcre.py expression: cache_entry.src_logits is
+    # Replicate the bitresedit.py expression: cache_entry.src_logits is
     # stored as [B, L*D, 2] (matching logits_gen.shape — see
-    # AREdit/infinity_editor.py:1826 cache_source_image), then dcre.py
+    # AREdit/infinity_editor.py:1826 cache_source_image), then bitresedit.py
     # reshapes to [B, P_k, D, 2] and applies to_logodds.
     cache_src_logits_flat = torch.randn(B, P_k * D, 2) * 1.5
     cached_2c = cache_src_logits_flat.reshape(B, P_k, D, 2)
@@ -995,11 +995,11 @@ def test_pass1_legacy_broken_uses_cache() -> None:
     # no-op and the cell-D experiment would silently match cell A.
     assert not torch.allclose(d_S_edit_same, d_S_edit_cache, atol=1e-3)
     # Wiring sentinel: ``to_logodds(cached_2c)`` is exactly the slice
-    # the dcre.py path injects when ``pass1_legacy_broken`` is set.
+    # the bitresedit.py path injects when ``pass1_legacy_broken`` is set.
     # If the reshape order or dtype-cast changed, this assertion fails.
     expected = cached_2c[..., 1] - cached_2c[..., 0]
     assert torch.allclose(d_S_edit_cache, expected, atol=1e-7)
-    # Reshape invariant: dcre.py's reshape preserves bit ordering, so
+    # Reshape invariant: bitresedit.py's reshape preserves bit ordering, so
     # the flat-to-3D path produces the same per-bit log-odds as the
     # 2D path.
     flat_logodds = to_logodds(cache_src_logits_flat).reshape(B, P_k, D)
@@ -1044,7 +1044,7 @@ def test_pass1_legacy_broken_uses_cache() -> None:
     # Phrase-contrast path: apply_ep_ctarcfg uses
     # ``Δℓ_neg_raw = d_S_phrase − d_T_phrase``, so ``d_S_edit`` is
     # silently unused inside the helper. Under cell D in production,
-    # the swap STILL has effect because the dcre.py spatial-gate /
+    # the swap STILL has effect because the bitresedit.py spatial-gate /
     # conflict-mask code (called BEFORE apply_ep_ctarcfg) reads
     # ``d_S_edit`` directly — but that flow is outside this helper.
     # We assert the helper-level silence here so a refactor that
@@ -1075,7 +1075,7 @@ def test_ep_ctarcfg_pass1_branch_kv_invariant() -> None:
     BOTH modes; only the *consumed* ``ℓ_S^edit`` slice flips when
     ``pass1_legacy_broken`` is set.
 
-    This unit test cannot exercise the full dcre.py Pass-2 forward
+    This unit test cannot exercise the full bitresedit.py Pass-2 forward
     without a model, so we verify the helper-layer signature instead:
 
       * ``apply_ep_ctarcfg`` requires all five log-odds tensors
@@ -1126,7 +1126,7 @@ def test_ep_ctarcfg_pass1_branch_kv_invariant() -> None:
     assert d_g_bern.shape == (B, P_k, D)
     assert d_g_raw.shape == (B, P_k, D)
     # Round-trip the helper diag through ``logodds_to_two_class_logits``
-    # to confirm the per-bit reshape is mode-independent (the dcre.py
+    # to confirm the per-bit reshape is mode-independent (the bitresedit.py
     # site relies on this so AR-head sampling shapes don't drift between
     # cells).
     head_bern = logodds_to_two_class_logits(d_g_bern)

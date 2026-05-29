@@ -1,0 +1,22 @@
+# Model weights and datasets are downloaded, never committed.
+/weights/
+/data/
+
+# Evaluation outputs
+/outputs/
+/test_outputs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.log

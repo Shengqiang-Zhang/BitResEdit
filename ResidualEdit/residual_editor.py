@@ -61,12 +61,9 @@ class ResidualEditor(InfinityEditor):
     All residual methods share the principle of computing edits as soft-gated
     residuals in continuous code space, avoiding discrete token quantization.
 
-    Subclasses:
-        - DCRE: Dual-Codebook Residual Editing
-        - ECB: Expected Code Blending
-        - GBG: Gaussian-Blurred Gate Fusion
-        - FDRI: Frequency-Domain Residual Injection
-        - SFDE: Scale-Frequency Disentangled Editing
+    Subclass:
+        - BitResEdit: mask-only per-bit AR-CFG guidance + per-scale gated
+          source-anchored residual + GT-mask composite.
     """
 
     @torch.no_grad()
@@ -81,7 +78,7 @@ class ResidualEditor(InfinityEditor):
         has shape ``[N * per_branch_B, ...]``. The cross-attention
         ``cu_seqlens`` are offset across prompts so each prompt's
         text-token range is its own causal block (matching the existing
-        2-branch CFG offset logic at ``ResidualEdit/dcre.py:1640``).
+        2-branch CFG offset logic).
 
         Args:
             prompts: List of prompt strings (length ``N``); ``None`` /

@@ -17,7 +17,7 @@ helpers are *per-scale* (operate on tensors shaped ``[B, P_k, D]``) — the
 caller invokes them once per Pass-2 scale so the variable position
 count ``P_k`` stays correct.
 
-Functions here are intentionally pure (no DCRE state) so they can be unit-
+Functions here are intentionally pure (no editor state) so they can be unit-
 tested in isolation and reused by other residual editors.
 """
 
@@ -341,7 +341,7 @@ def build_arcfg_position_mask(
     Callers under ``apply_spatial_patchify=0`` pass the model-token
     grid (``[B, 1, scale_h, scale_w]``) directly; callers under
     patchify=1 pass the vae-token grid (``[B, 1, 2*scale_h, 2*scale_w]``)
-    via ``DCRE._arcfg_edit_region_at_logit_grid`` so the resulting
+    via the editor's edit-region indicator so the resulting
     ``[B, H*W*bit_dim, 1]`` mask aligns with the X3 reshape ``[B, P_k,
     bit_dim, 2]`` where ``P_k = vae_spatial``.
     """
@@ -851,7 +851,7 @@ def build_spatial_gate(
 
     Args:
         edit_gate: ``[B, P_k]`` float tensor in ``[0, 1]`` from the
-            existing DCRE edit-region indicator (``arcfg_edit_region_native``
+            existing edit-region indicator (``arcfg_edit_region_native``
             flattened over spatial dims).
         d_T: ``[B, P_k, D]`` per-bit target log-odds.
         d_S: ``[B, P_k, D]`` per-bit source log-odds.
@@ -1139,7 +1139,7 @@ def apply_ep_ctarcfg(
             to post-τ space, then α-project with the post-α L∞ clip
             suppressed (so the budget is applied exactly once).
         d_neg_raw_override: P0b extension (added 2026-05-05; plan
-            ``plan/improve_geocfg_a1.md`` Task 1.5). When not ``None``,
+            the per-operator eta map). When not ``None``,
             the helper uses this tensor verbatim as ``d_neg_raw`` and
             ignores the ``arcfg_neg_direction`` switch (and thus also
             ``use_phrase_contrast``). This decouples the negative

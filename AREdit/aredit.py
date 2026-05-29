@@ -78,7 +78,7 @@ class AREdit(InfinityEditor):
         if "final_indices" not in intermediates:
             raise ValueError(
                 "check_edited_images requires 'final_indices' in intermediates, "
-                "which is only produced by token-reassembly-based editors (not DCRE)."
+                "which is only produced by token-reassembly-based editors."
             )
         final_indices_list = intermediates["final_indices"]
         summed_codes = 0
@@ -410,12 +410,9 @@ class AREdit(InfinityEditor):
 
         cross_attn_extractor = None
         if capture_cross_attn:
-            from AVSI_robust.hooks import CrossAttentionExtractor
-
-            cross_attn_extractor = CrossAttentionExtractor(
-                self.model, target_layers=cross_attn_layers
+            raise NotImplementedError(
+                "cross-attention capture is not available in this release build."
             )
-            cross_attn_extractor.register_hooks()
 
         # Enable KV caching
         self._enable_kv_caching(True)

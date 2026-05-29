@@ -19,14 +19,10 @@ gated source-anchored residual:
 
     c_edit = c_src + g_GT · (c_tgt^k − c_src^k)
 
-This class is intentionally mask-only — the GT mask is REQUIRED. Every
-branch the ablation row table does not exercise (probability-divergence
-gate, cross-attention mask constraint / composite blending / elastic
-gating, MBT-Cluster cube-graph transport, "ResEdit-disabled" sibling,
-ep_ctarcfg / ct_arcfg / off AR-CFG modes, X2 / X4a / X4b / X5
-forward-ablation knobs, §11.x debug diagnostics, the no-mask code path)
-is omitted so this file stays small and easy to read end-to-end. For
-ablation rows or no-mask experiments use :class:`DCRE` instead.
+This class is intentionally mask-only — the GT mask is REQUIRED. It
+keeps only the components used by the published method; ablation-only
+branches and the no-mask code path are omitted so this file stays small
+and easy to read end-to-end.
 """
 
 from typing import List, Optional, Tuple, Union
@@ -268,7 +264,7 @@ class BitResEdit(ResidualEditor):
         m = self._gaussian_blur_mask(m, self.gt_mask_blur_kernel, self.gt_mask_blur_sigma)
         if self.apply_soft_mask:
             # Sigmoid sharpening: steepens transitions around `threshold` with
-            # slope `temperature`. Mirrors DCRE._build_sigmoid_attention_mask.
+            # slope `temperature`.
             m = torch.sigmoid(self.soft_mask_temperature * (m - self.soft_mask_threshold))
         max_val = m.amax(dim=(-2, -1), keepdim=True).clamp(min=1e-6)
         return (m / max_val).clamp(0, 1)
@@ -367,7 +363,7 @@ class BitResEdit(ResidualEditor):
                 )
         if gt_mask is None:
             raise ValueError(
-                "BitResEdit is mask-only — gt_mask is required (use DCRE for the no-mask path)."
+                "BitResEdit is mask-only — gt_mask is required."
             )
         if cfg <= 0:
             raise ValueError(f"cfg must be positive, got {cfg}")
@@ -384,7 +380,7 @@ class BitResEdit(ResidualEditor):
         _, _, input_H, input_W = image.shape
 
         # Resolve the model's native resolution for this aspect ratio
-        # (matches DCRE's template snap so images at non-native sizes
+        # (snap to the model's native template so images at non-native sizes
         # are rescaled before encoding).
         from infinity.utils.dynamic_resolution import (
             dynamic_resolution_h_w,
@@ -430,7 +426,7 @@ class BitResEdit(ResidualEditor):
         # src_logits are unused in this code path (X0 reads ℓ_S from the
         # per-scale 3-branch forward); we still call cache_source_image
         # because it also runs the source AR forward to align the model
-        # state, mirroring how DCRE establishes the cache before Pass 2.
+        # state before the per-scale residual pass.
         cache = self.cache_source_image(image, source_prompt, scale_schedule, tau=tau)
 
         # Build per-scale source codes upsampled to the final resolution.
@@ -668,7 +664,7 @@ class BitResEdit(ResidualEditor):
                     )
 
                 # Prepare next-scale input from the running edit codes
-                # (mirrors the DCRE Pass-2 next-stage loop so the AR
+                # (so the AR
                 # context stays consistent with the residual we just
                 # accumulated).
                 if si < len(scale_schedule) - 1:

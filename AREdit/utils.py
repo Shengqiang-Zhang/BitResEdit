@@ -365,8 +365,7 @@ def display_scale_comparison_from_editor(
     if "final_indices" not in intermediates:
         raise ValueError(
             "display_scale_comparison_from_editor requires 'final_indices' in "
-            "intermediates, which is only produced by token-reassembly-based editors "
-            "(not DCRE)."
+            "intermediates, which is only produced by token-reassembly-based editors."
         )
 
     # Get original images from source cache
@@ -387,21 +386,21 @@ def display_scale_comparison_from_editor(
     )
 
 
-def display_scale_comparison_from_dcre_editor(
+def display_scale_comparison_from_residual_editor(
     editor,
     intermediates: dict,
     save_path: Optional[str] = None,
     figsize_per_image: Tuple[int, int] = (4, 4),
 ) -> None:
     """
-    Display per-scale source vs edited image comparison for a DCRE editor.
+    Display per-scale source vs edited image comparison for a residual editor.
 
-    Unlike token-reassembly methods, DCRE edits in continuous VAE code space and
+    Unlike token-reassembly methods, residual editing works in continuous VAE code space and
     captures partial accumulated codes at each scale during editing. This function
     uses those stored images directly from intermediates.
 
     Args:
-        editor: DCRE editor instance with a populated cache (after calling edit_image).
+        editor: Residual editor instance with a populated cache (after calling edit_image).
         intermediates: Dictionary returned by edit_image when return_intermediates=True.
             Must contain 'src_images_per_scale' and 'edit_images_per_scale' keys,
             which are only present when edit_image is called with return_intermediates=True.
@@ -415,7 +414,7 @@ def display_scale_comparison_from_dcre_editor(
             target_prompt="a photo of a dog",
             return_intermediates=True,
         )
-        display_scale_comparison_from_dcre_editor(dcre_editor, intermediates)
+        display_scale_comparison_from_residual_editor(editor, intermediates)
     """
     if "src_images_per_scale" not in intermediates:
         raise ValueError(
@@ -492,7 +491,7 @@ def visualize_pre_reassemble_image(
         raise ValueError(
             "visualize_pre_reassemble_image requires 'final_indices' and "
             "'generated_indices' in intermediates, which are only produced by "
-            "token-reassembly-based editors (not DCRE)."
+            "token-reassembly-based editors."
         )
 
     scale_schedule = editor.cache.scale_schedule
@@ -614,7 +613,7 @@ def display_pre_reassemble_comparison(
         raise ValueError(
             "display_pre_reassemble_comparison requires 'final_indices' and "
             "'generated_indices' in intermediates, which are only produced by "
-            "token-reassembly-based editors (not DCRE)."
+            "token-reassembly-based editors."
         )
 
     scale_schedule = editor.cache.scale_schedule

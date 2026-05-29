@@ -1,4 +1,4 @@
-"""Pytest conftest: put repo root on sys.path so `scripts.*` is importable."""
+"""Pytest conftest: put repo root on sys.path so top-level packages are importable."""
 from __future__ import annotations
 
 import sys

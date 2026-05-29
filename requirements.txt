@@ -1,0 +1,49 @@
+# BitResEdit / AREdit — Python dependencies for inference + PIE-Bench evaluation.
+# Tested with Python 3.12 and CUDA-enabled PyTorch >= 2.5.1 (FlexAttention).
+# `flash-attn` needs a matching CUDA toolchain; install per its own
+# instructions if a prebuilt wheel is unavailable for your environment.
+
+# Core deep learning
+torch>=2.5.1
+torchvision
+torchmetrics
+numpy
+Pillow
+scipy
+scikit-image
+
+# Hugging Face ecosystem (Infinity transformer + flan-t5-xl text encoder)
+transformers
+huggingface_hub
+safetensors
+
+# Configuration
+omegaconf
+
+# Image processing
+opencv-python-headless
+einops
+imageio
+kornia
+
+# Model architecture / attention
+timm>=0.9.6
+flash_attn
+
+# Evaluation metrics (PIE-Bench background-preservation + blur/artifact)
+pyiqa
+lpips
+
+# Visualization & data
+matplotlib
+seaborn
+pandas
+tqdm
+rich
+
+# Utilities
+pytz
+pyyaml
+
+# Tests
+pytest

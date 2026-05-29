@@ -1,7 +1,7 @@
 """Shared utilities for evaluation scripts.
 
 Contains model loading, editor creation, and image editing dispatch functions
-used by both run_pie_bench.py and run_full_eval.py.
+used by run_full_eval.py.
 """
 
 import json
@@ -101,8 +101,7 @@ def create_editor(
     """Create an editor instance based on the method name.
 
     Args:
-        method: Name of the editing method; one of "aredit", "avsi_robust",
-            "sfde", "csas", "dcre", "isrr", "pmc_mpt".
+        method: Name of the editing method; one of "aredit" or "bitresedit".
         infinity: The Infinity transformer model
         vae: The VAE model
         text_encoder: The text encoder
@@ -129,249 +128,6 @@ def create_editor(
             device=device,
             dtype=dtype,
         )
-    elif method == "avsi_robust":
-        from AVSI_robust.avsi_robust_edit import AVSIRobustEdit
-
-        # Get AVSI-specific constructor parameters from config
-        avsi_cfg = cfg.get("avsi_robust", {})
-        return AVSIRobustEdit(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-            # Mask tracking params
-            mask_alpha=avsi_cfg.get("mask_alpha", 0.7),
-            mask_initial_weight=avsi_cfg.get("mask_initial_weight", 0.9),
-            mask_final_weight=avsi_cfg.get("mask_final_weight", 0.1),
-            mask_decay_type=avsi_cfg.get("mask_decay_type", "cosine"),
-            mask_blur_sigma=avsi_cfg.get("mask_blur_sigma", 0.8),
-            # Soft-DMA params
-            dma_lambda_start=avsi_cfg.get("dma_lambda_start", 6.0),
-            dma_lambda_end=avsi_cfg.get("dma_lambda_end", 2.0),
-            dma_mu_start=avsi_cfg.get("dma_mu_start", 0.8),
-            dma_mu_end=avsi_cfg.get("dma_mu_end", 0.2),
-            dma_decay_type=avsi_cfg.get("dma_decay_type", "cosine"),
-            # KVH params
-            kvh_strength=avsi_cfg.get("kvh_strength", 1.0),
-            kvh_style_start=avsi_cfg.get("kvh_style_start", 0.6),
-            kvh_style_end=avsi_cfg.get("kvh_style_end", 0.9),
-            # Head selection
-            enable_head_selection=avsi_cfg.get("enable_head_selection", True),
-        )
-    elif method == "sfde":
-        from ResidualEdit.sfde import SFDE
-
-        return SFDE(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-        )
-    elif method == "csas":
-        from AREdit.csas import CSAS
-
-        return CSAS(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-        )
-    elif method == "dcre_scope":
-        # Source-conditioned DCRE variant that uses SCOPE spatial gating
-        # (replace/insert/delete masks) on top of the DCRE residual flow.
-        from ResidualEdit.dcre_scope import DCREScope
-
-        dcre_cfg = cfg.edit
-        return DCREScope(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-            # Core DCRE gating params shared with dcre
-            gate_temperature=dcre_cfg.get("gate_temperature", 5.0),
-            gate_bias=dcre_cfg.get("gate_bias", 0.0),
-            residual_scale=dcre_cfg.get("residual_scale", 1.0),
-            cross_attn_mask_quantile=dcre_cfg.get("cross_attn_mask_quantile", 0.75),
-            cross_attn_mask_max_resolution=dcre_cfg.get("cross_attn_mask_max_resolution", 64),
-            cross_attn_keep_components=dcre_cfg.get("cross_attn_keep_components", 1),
-            cross_attn_mask_mode=dcre_cfg.get("cross_attn_mask_mode", "composite"),
-            cross_attn_constraint_method=dcre_cfg.get("cross_attn_constraint_method", "quantile_lcc"),
-            cross_attn_head_topk=dcre_cfg.get("cross_attn_head_topk", 4),
-            cross_attn_layer_weight_power=dcre_cfg.get("cross_attn_layer_weight_power", 1.0),
-            cross_attn_hysteresis_high_quantile=dcre_cfg.get("cross_attn_hysteresis_high_quantile", 0.85),
-            cross_attn_hysteresis_low_quantile=dcre_cfg.get("cross_attn_hysteresis_low_quantile", 0.6),
-            cross_attn_token_saliency_power=dcre_cfg.get("cross_attn_token_saliency_power", 1.0),
-            cross_attn_scale_consistency_ema=dcre_cfg.get("cross_attn_scale_consistency_ema", 0.6),
-            composite_blur_kernel=dcre_cfg.get("composite_blur_kernel", 5),
-            composite_blur_sigma=dcre_cfg.get("composite_blur_sigma", 2.0),
-            soft_mask_temperature=dcre_cfg.get("soft_mask_temperature", 10.0),
-            soft_mask_threshold=dcre_cfg.get("soft_mask_threshold", 0.5),
-            elastic_gating_alpha=dcre_cfg.get("elastic_gating_alpha", 1.0),
-            elastic_gating_alpha_decay=dcre_cfg.get("elastic_gating_alpha_decay", False),
-            elastic_gating_max_resolution=dcre_cfg.get("elastic_gating_max_resolution", 64),
-            elastic_gating_src_suppression_beta=dcre_cfg.get("elastic_gating_src_suppression_beta", 0.0),
-            elastic_gating_min_gate=dcre_cfg.get("elastic_gating_min_gate", 0.0),
-            elastic_gating_min_gate_coarse=dcre_cfg.get("elastic_gating_min_gate_coarse", 0.0),
-            elastic_gating_coarse_cutoff=dcre_cfg.get("elastic_gating_coarse_cutoff", 2),
-            elastic_gating_partial_freeze_scale=dcre_cfg.get("elastic_gating_partial_freeze_scale", 0.0),
-            elastic_tgt_mask_method=dcre_cfg.get("elastic_tgt_mask_method", "sigmoid"),
-            elastic_tgt_mask_blur_kernel=dcre_cfg.get("elastic_tgt_mask_blur_kernel", 0),
-            elastic_tgt_mask_blur_sigma=dcre_cfg.get("elastic_tgt_mask_blur_sigma", 0.0),
-            elastic_tgt_mask_power=dcre_cfg.get("elastic_tgt_mask_power", 1.0),
-            elastic_gate_aggregate_method=dcre_cfg.get("elastic_gate_aggregate_method", "max"),
-            elastic_gate_scale_topk=dcre_cfg.get("elastic_gate_scale_topk", 0),
-            elastic_gate_consensus_threshold=dcre_cfg.get("elastic_gate_consensus_threshold", 0.5),
-            elastic_gate_tgt_blend=dcre_cfg.get("elastic_gate_tgt_blend", 0.0),
-            # SCOPE-specific hyperparameters
-            scope_enabled=dcre_cfg.get("scope_enabled", True),
-            scope_feature_blend=dcre_cfg.get("scope_feature_blend", 0.5),
-            scope_preserve_strength=dcre_cfg.get("scope_preserve_strength", 1.0),
-            scope_support_dilation_kernel=dcre_cfg.get("scope_support_dilation_kernel", 9),
-            scope_grounding_enabled=dcre_cfg.get("scope_grounding_enabled", True),
-            scope_grounding_model_name=dcre_cfg.get("scope_grounding_model_name", "google/owlvit-base-patch32"),
-            scope_grounding_threshold=dcre_cfg.get("scope_grounding_threshold", 0.01),
-            scope_grounding_blend=dcre_cfg.get("scope_grounding_blend", 0.65),
-        )
-    elif method == "dcre":
-        from ResidualEdit.dcre import DCRE
-
-        dcre_cfg = cfg.edit
-        return DCRE(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-            gate_temperature=dcre_cfg.get("gate_temperature", 5.0),
-            gate_bias=dcre_cfg.get("gate_bias", 0.0),
-            residual_scale=dcre_cfg.get("residual_scale", 1.0),
-            cross_attn_mask_quantile=dcre_cfg.get("cross_attn_mask_quantile", 0.75),
-            cross_attn_mask_max_resolution=dcre_cfg.get("cross_attn_mask_max_resolution", 64),
-            cross_attn_keep_components=dcre_cfg.get("cross_attn_keep_components", 1),
-            cross_attn_mask_mode=dcre_cfg.get("cross_attn_mask_mode", "per_scale"),
-            cross_attn_constraint_method=dcre_cfg.get("cross_attn_constraint_method", "quantile_lcc"),
-            cross_attn_head_topk=dcre_cfg.get("cross_attn_head_topk", 4),
-            cross_attn_layer_weight_power=dcre_cfg.get("cross_attn_layer_weight_power", 1.0),
-            cross_attn_hysteresis_high_quantile=dcre_cfg.get("cross_attn_hysteresis_high_quantile", 0.85),
-            cross_attn_hysteresis_low_quantile=dcre_cfg.get("cross_attn_hysteresis_low_quantile", 0.6),
-            cross_attn_token_saliency_power=dcre_cfg.get("cross_attn_token_saliency_power", 1.0),
-            cross_attn_scale_consistency_ema=dcre_cfg.get("cross_attn_scale_consistency_ema", 0.6),
-            composite_blur_kernel=dcre_cfg.get("composite_blur_kernel", 5),
-            composite_blur_sigma=dcre_cfg.get("composite_blur_sigma", 2.0),
-            soft_mask_temperature=dcre_cfg.get("soft_mask_temperature", 10.0),
-            soft_mask_threshold=dcre_cfg.get("soft_mask_threshold", 0.5),
-            elastic_gating_alpha=dcre_cfg.get("elastic_gating_alpha", 1.0),
-            elastic_gating_alpha_decay=dcre_cfg.get("elastic_gating_alpha_decay", False),
-            elastic_gating_max_resolution=dcre_cfg.get("elastic_gating_max_resolution", 64),
-            elastic_gating_src_suppression_beta=dcre_cfg.get("elastic_gating_src_suppression_beta", 0.0),
-            elastic_gating_min_gate=dcre_cfg.get("elastic_gating_min_gate", 0.0),
-            elastic_gating_min_gate_coarse=dcre_cfg.get("elastic_gating_min_gate_coarse", 0.0),
-            elastic_gating_coarse_cutoff=dcre_cfg.get("elastic_gating_coarse_cutoff", 2),
-            elastic_gating_partial_freeze_scale=dcre_cfg.get("elastic_gating_partial_freeze_scale", 0.0),
-            elastic_tgt_mask_method=dcre_cfg.get("elastic_tgt_mask_method", "sigmoid"),
-            elastic_tgt_mask_blur_kernel=dcre_cfg.get("elastic_tgt_mask_blur_kernel", 0),
-            elastic_tgt_mask_blur_sigma=dcre_cfg.get("elastic_tgt_mask_blur_sigma", 0.0),
-            elastic_tgt_mask_power=dcre_cfg.get("elastic_tgt_mask_power", 1.0),
-            elastic_gate_aggregate_method=dcre_cfg.get("elastic_gate_aggregate_method", "max"),
-            elastic_gate_scale_topk=dcre_cfg.get("elastic_gate_scale_topk", 0),
-            elastic_gate_consensus_threshold=dcre_cfg.get("elastic_gate_consensus_threshold", 0.5),
-            elastic_gate_tgt_blend=dcre_cfg.get("elastic_gate_tgt_blend", 0.0),
-            # GeoCFG-Cluster Component A
-            arcfg_eta=dcre_cfg.get("arcfg_eta", 0.0),
-            arcfg_eta_anneal_schedule=dcre_cfg.get("arcfg_eta_anneal_schedule", "linear_decay"),
-            arcfg_eta_clamp=dcre_cfg.get("arcfg_eta_clamp", 5.0),
-            arcfg_neutral_prefix_source_forward=dcre_cfg.get(
-                "arcfg_neutral_prefix_source_forward", True
-            ),
-            arcfg_non_shared_tokens_only=dcre_cfg.get("arcfg_non_shared_tokens_only", True),
-            arcfg_position_threshold=dcre_cfg.get("arcfg_position_threshold", 0.0),
-            # GeoCFG-A2 (ep_ctarcfg) Component A
-            arcfg_mode=dcre_cfg.get("arcfg_mode", "off"),
-            arcfg_source_context_mode=dcre_cfg.get("arcfg_source_context_mode", "same_prefix"),
-            arcfg_logodds_mode=dcre_cfg.get("arcfg_logodds_mode", "per_bit_bernoulli"),
-            arcfg_negative_direction=dcre_cfg.get("arcfg_negative_direction", "phrase_with_fallback"),
-            arcfg_conflict_signal=dcre_cfg.get("arcfg_conflict_signal", "bernoulli_kl"),
-            arcfg_spatial_gate=dcre_cfg.get("arcfg_spatial_gate", "divergence_only"),
-            arcfg_operator_policy=dcre_cfg.get("arcfg_operator_policy", "prompt_diff_rules"),
-            arcfg_eta0=dcre_cfg.get("arcfg_eta0", 1.0),
-            arcfg_conflict_kappa=dcre_cfg.get("arcfg_conflict_kappa", 0.05),
-            arcfg_div_kappa=dcre_cfg.get("arcfg_div_kappa", 0.05),
-            arcfg_div_aggregate=dcre_cfg.get("arcfg_div_aggregate", "mean"),
-            arcfg_margin=dcre_cfg.get("arcfg_margin", 0.0),
-            arcfg_kl_delta=dcre_cfg.get("arcfg_kl_delta", 0.3),
-            arcfg_l_inf_clamp=dcre_cfg.get("arcfg_l_inf_clamp", 5.0),
-            arcfg_marginal_entropy_match=dcre_cfg.get("arcfg_marginal_entropy_match", False),
-            arcfg_use_attn=dcre_cfg.get("arcfg_use_attn", False),
-            arcfg_attn_entropy_max_ratio=dcre_cfg.get("arcfg_attn_entropy_max_ratio", 0.85),
-            arcfg_attn_min_tokens=dcre_cfg.get("arcfg_attn_min_tokens", 64),
-            arcfg_log_diagnostics=dcre_cfg.get("arcfg_log_diagnostics", True),
-            arcfg_log_drift_k=dcre_cfg.get("arcfg_log_drift_k", True),
-            arcfg_log_attn_entropy=dcre_cfg.get("arcfg_log_attn_entropy", True),
-            arcfg_log_pass1_kl_drift=dcre_cfg.get("arcfg_log_pass1_kl_drift", True),
-            arcfg_strict_parser_fallback_threshold=dcre_cfg.get(
-                "arcfg_strict_parser_fallback_threshold", 0.05
-            ),
-            # §11.9 head-diagnostic knobs (DEBUG-ONLY).
-            arcfg_neg_direction_debug=dcre_cfg.get(
-                "arcfg_neg_direction_debug", None
-            ),
-            arcfg_sign_inject_magnitude=dcre_cfg.get(
-                "arcfg_sign_inject_magnitude", 2.0
-            ),
-            # §11.16 v1 → v2 code-archaeology knob (DEBUG-ONLY).
-            arcfg_spatial_gate_mode=dcre_cfg.get(
-                "arcfg_spatial_gate_mode", "v2_js_continuous"
-            ),
-            # §11.16 / §11.17 cell-K clamp-ordering knob (DEBUG-ONLY).
-            arcfg_clamp_order=dcre_cfg.get(
-                "arcfg_clamp_order", "v2_post_tau_post_alpha"
-            ),
-            # GeoCFG-A1 forward-ablation knobs (plan/improve_geocfg_a1.md).
-            # Each defaults to the byte-identical A1 baseline so omitting
-            # them from the YAML reproduces the pre-knob behaviour.
-            arcfg_v1_source_prefix_mode=dcre_cfg.get(
-                "arcfg_v1_source_prefix_mode", "pass1_cache"
-            ),
-            arcfg_v1_negative_anchor=dcre_cfg.get(
-                "arcfg_v1_negative_anchor", "unconditional"
-            ),
-            arcfg_v1_negative_phrase_mode=dcre_cfg.get(
-                "arcfg_v1_negative_phrase_mode", "full_prompt"
-            ),
-            arcfg_v1_logit_space=dcre_cfg.get(
-                "arcfg_v1_logit_space", "raw_2class_l_inf"
-            ),
-            arcfg_v1_spatial_gate_mode=dcre_cfg.get(
-                "arcfg_v1_spatial_gate_mode", "binary"
-            ),
-            arcfg_v1_conflict_mask_enabled=dcre_cfg.get(
-                "arcfg_v1_conflict_mask_enabled", False
-            ),
-            arcfg_v1_operator_eta_enabled=dcre_cfg.get(
-                "arcfg_v1_operator_eta_enabled", False
-            ),
-            arcfg_v1_force_5branch=dcre_cfg.get(
-                "arcfg_v1_force_5branch", False
-            ),
-            # GeoCFG-Cluster Component B
-            mbt_cluster_enabled=dcre_cfg.get("mbt_cluster_enabled", False),
-            mbt_cluster_block_size=dcre_cfg.get("mbt_cluster_block_size", 4),
-            mbt_density_table_path=dcre_cfg.get("mbt_density_table_path", ""),
-            mbt_density_top_frac=dcre_cfg.get("mbt_density_top_frac", 1.0),
-            mbt_antithetic_pairing=dcre_cfg.get("mbt_antithetic_pairing", False),
-            mbt_boundary_eps=dcre_cfg.get("mbt_boundary_eps", 0.0),
-            # Ablation knob: bypass ResEdit's per-scale gated residual.
-            disable_resedit=dcre_cfg.get("disable_resedit", False),
-        )
     elif method == "bitresedit":
         # Self-contained, mask-only BitEdit + ResEdit editor — the
         # canonical full-method row of the BitResEdit ablation table
@@ -380,9 +136,9 @@ def create_editor(
         from ResidualEdit.bitresedit import BitResEdit
 
         edit = cfg.edit
-        # composite_blur_* in bitresedit.yaml is the DCRE-style alias for
-        # gt_mask_blur_*; honour it when present so hp-search overrides via
-        # the public DCRE knob name still reach BitResEdit.
+        # composite_blur_* in bitresedit.yaml is an alias for
+        # gt_mask_blur_*; honour it when present so config overrides via
+        # that knob name still reach BitResEdit.
         gt_blur_kernel = edit.get("gt_mask_blur_kernel", None)
         if gt_blur_kernel is None:
             gt_blur_kernel = edit.get("composite_blur_kernel", 5)
@@ -415,58 +171,9 @@ def create_editor(
             soft_mask_temperature=edit.get("soft_mask_temperature", 10.0),
             soft_mask_threshold=edit.get("soft_mask_threshold", 0.5),
         )
-    elif method == "isrr":
-        from AREdit.isrr import ISRR
-
-        return ISRR(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-        )
-    elif method == "pmc_mpt":
-        from AREdit.pmc_mpt import PMC_MPT
-
-        return PMC_MPT(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            device=device,
-            dtype=dtype,
-        )
-    elif method == "rl_editor":
-        # Plan §3185-3189 / Task 1.7: Stage-1 (and later Stage-2/3) editor
-        # wrapped for the PIE-Bench eval harness. Stage 1 evals leave
-        # ``controller=None`` so edit_image reduces to a deterministic
-        # commit-only AR decode under the trained LoRA + source-cross-
-        # attn adapter loaded from ``adapter_ckpt``.
-        from pathlib import Path
-
-        from var_editing_with_rl.rl_editor import RLEditor
-
-        edit_cfg = cfg.edit
-        adapter_ckpt = edit_cfg.get("adapter_ckpt", None)
-        if adapter_ckpt is None:
-            raise ValueError(
-                "method=rl_editor requires edit.adapter_ckpt (path to a "
-                "Stage-1 / Stage-1.5 adapter checkpoint)."
-            )
-        return RLEditor(
-            model=infinity,
-            vae=vae,
-            text_encoder=text_encoder,
-            text_tokenizer=text_tokenizer,
-            adapter_ckpt=Path(adapter_ckpt),
-            controller=None,
-            device=device,
-            dtype=dtype,
-        )
     else:
         raise ValueError(
-            f"Unknown editing method: {method}. Supported: aredit, avsi_robust, sfde, csas, dcre, dcre_scope, bitresedit, isrr, pmc_mpt, rl_editor"
+            f"Unknown editing method: {method}. Supported: aredit, bitresedit"
         )
 
 
@@ -501,7 +208,8 @@ def call_edit_image(
         return_intermediates: If True, return (edited_image, intermediates_dict)
         original_prompt_raw: Bracket-preserving source prompt for the
             GeoCFG-A2 (``arcfg_mode=ep_ctarcfg``) edit-phrase parser.
-            Consumed only by ``method == "dcre"``; ignored otherwise.
+            Consumed by BitResEdit's edit-phrase parser when enabled;
+            ignored otherwise.
         editing_prompt_raw: Bracket-preserving target prompt — same
             constraint as above.
         blended_word: PIE-Bench-style blended-word annotation (optional).
@@ -533,84 +241,6 @@ def call_edit_image(
             return_intermediates=return_intermediates,
             reassemble_cutoff=edit_cfg.get("reassemble_cutoff", None),
         )
-    elif method == "avsi_robust":
-        return editor.edit_image(
-            image=image,
-            source_prompt=source_prompt,
-            target_prompt=target_prompt,
-            cfg=edit_cfg.cfg,
-            tau=edit_cfg.tau,
-            top_k=edit_cfg.top_k,
-            top_p=edit_cfg.top_p,
-            enable_mask_tracking=edit_cfg.get("enable_mask_tracking", True),
-            enable_dma=edit_cfg.get("enable_dma", True),
-            enable_kvh=edit_cfg.get("enable_kvh", True),
-            enable_head_selection=edit_cfg.get("enable_head_selection", True),
-            mask_threshold=edit_cfg.get("mask_threshold", 0.5),
-            min_mask_ratio=edit_cfg.get("min_mask_ratio", 0.01),
-            negative_prompt=edit_cfg.get("negative_prompt", ""),
-            seed=cfg.runtime.seed,
-            scale_schedule=scale_schedule,
-            freeze_background_until=edit_cfg.get("freeze_background_until", None),
-        )
-    elif method == "dcre":
-        # GeoCFG-A2 (plan §3.1) requires cfg_insertion_layer == 0 so the
-        # per-prompt log-odds are cleanly recoverable from the head. Use
-        # dot-notation (matches load_models at line 44) so a missing key in
-        # the model config fails fast at startup instead of silently
-        # defaulting to 0 and masking a misconfiguration. The value is
-        # then forwarded into ``edit_image`` so its precondition check can
-        # raise on a non-zero override.
-        cfg_insertion_layer = int(cfg.model.cfg_insertion_layer)
-        return editor.edit_image(
-            image=image,
-            source_prompt=source_prompt,
-            target_prompt=target_prompt,
-            cfg=edit_cfg.cfg,
-            tau=edit_cfg.tau,
-            top_k=edit_cfg.top_k,
-            top_p=edit_cfg.top_p,
-            gamma=edit_cfg.gamma,
-            negative_prompt=edit_cfg.get("negative_prompt", ""),
-            seed=cfg.runtime.seed,
-            scale_schedule=scale_schedule,
-            cfg_insertion_layer=cfg_insertion_layer,
-            gt_mask=gt_mask,
-            use_gt_mask_for_editing=edit_cfg.get("use_gt_mask", False),
-            return_intermediates=return_intermediates,
-            gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
-            gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
-            gt_mask_blur_sigma=edit_cfg.get("gt_mask_blur_sigma", None),
-            # GeoCFG-A2 parser inputs — consumed only when arcfg_mode='ep_ctarcfg'.
-            original_prompt_raw=original_prompt_raw,
-            editing_prompt_raw=editing_prompt_raw,
-            blended_word=blended_word,
-            editing_type_id=editing_type_id,
-        )
-    elif method == "dcre_scope":
-        # DCREScope signature matches DCRE with additional SCOPE state kept on
-        # the editor instance (already set in create_editor). Always request
-        # intermediates when the caller wants them so we can persist the
-        # final replacement gate.
-        return editor.edit_image(
-            image=image,
-            source_prompt=source_prompt,
-            target_prompt=target_prompt,
-            cfg=edit_cfg.cfg,
-            tau=edit_cfg.tau,
-            top_k=edit_cfg.top_k,
-            top_p=edit_cfg.top_p,
-            gamma=edit_cfg.gamma,
-            negative_prompt=edit_cfg.get("negative_prompt", ""),
-            seed=cfg.runtime.seed,
-            scale_schedule=scale_schedule,
-            gt_mask=gt_mask,
-            use_gt_mask_for_editing=edit_cfg.get("use_gt_mask", False),
-            return_intermediates=return_intermediates,
-            gt_mask_dilation_kernel=edit_cfg.get("gt_mask_dilation_kernel", 9),
-            gt_mask_blur_kernel=edit_cfg.get("gt_mask_blur_kernel", None),
-            gt_mask_blur_sigma=edit_cfg.get("gt_mask_blur_sigma", None),
-        )
     elif method == "bitresedit":
         # BitResEdit is mask-only; refuse to call it without gt_mask so
         # the failure mode is clear (instead of letting edit_image raise
@@ -638,56 +268,6 @@ def call_edit_image(
             editing_prompt_raw=editing_prompt_raw,
             blended_word=blended_word,
             editing_type_id=editing_type_id,
-        )
-    elif method in ("sfde", "csas", "isrr", "pmc_mpt"):
-        return editor.edit_image(
-            image=image,
-            source_prompt=source_prompt,
-            target_prompt=target_prompt,
-            cfg=edit_cfg.cfg,
-            tau=edit_cfg.tau,
-            top_k=edit_cfg.top_k,
-            top_p=edit_cfg.top_p,
-            gamma=edit_cfg.gamma,
-            negative_prompt=edit_cfg.get("negative_prompt", ""),
-            # threshold=edit_cfg.threshold,
-            # mask_mode=edit_cfg.mask_mode,
-            seed=cfg.runtime.seed,
-            scale_schedule=scale_schedule,
-            gt_mask=gt_mask,
-            return_intermediates=return_intermediates,
-        )
-    elif method == "rl_editor":
-        # RLEditor.edit_image takes (source_image, editing_prompt, mask=None,
-        # seed=...) and derives its own scale schedule from the source shape;
-        # ignore the caller's pre-built schedule. gt_mask comes in as
-        # [H, W] from run_pie_bench.py; expand to [B=1, 1, H, W].
-        #
-        # IMPORTANT — train/test prompt convention. Stage 1 training feeds
-        # the imperative ``instruction`` from each row's JSONL
-        # (var_editing_with_rl.trainer_stage1:132). The PIE-Bench harness
-        # default ``target_prompt`` is the bracket-stripped *editing_prompt*
-        # (full target caption like "a slanted rusty mountain bicycle...")
-        # — a different text distribution than instructions
-        # ("Make the frame rusty"). Prefer ``editing_instruction`` when
-        # supplied; fall back to ``target_prompt`` only when the caller
-        # cannot provide the instruction.
-        text_input = editing_instruction or target_prompt
-        mask = None
-        if gt_mask is not None:
-            m = gt_mask
-            while m.dim() < 4:
-                m = m.unsqueeze(0)
-            mask = m
-        return editor.edit_image(
-            source_image=image,
-            editing_prompt=text_input,
-            mask=mask,
-            seed=cfg.runtime.seed,
-            cfg=edit_cfg.cfg,
-            max_resamples=edit_cfg.get("max_resamples", 2),
-            max_total_resamples=edit_cfg.get("max_total_resamples", 6),
-            max_rollbacks=edit_cfg.get("max_rollbacks", 1),
         )
     else:
         raise ValueError(f"Unknown editing method: {method}")
